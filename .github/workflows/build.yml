@@ -1,25 +1,27 @@
 # Builds PlayRoom VR for Quest: the shadPS4 core natively on arm64 Debian trixie, the Quest host
-# APK and the TV companion APK. A tag v* also publishes them as a release.
+# APK and the TV companion APK. With a release tag, it also adds them to that release.
 # No game files are used or shipped.
 name: Build
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version_code:
         description: "Quest app version code (higher than the last one)"
-        required: false
+        required: true
       version_name:
         description: "Version name, e.g. 0.15"
-        required: false
+        required: true
       tv_version_code:
         description: "TV app version code (higher than the last one)"
-        required: false
+        required: true
       tv_version_name:
         description: "TV app version name, e.g. 0.8"
+        required: true
+      release_tag:
+        description: "Add the APKs to this release (created if missing), e.g. v0.16. Empty = artifacts only."
         required: false
+        default: ""
 
 permissions:
   contents: write
@@ -67,13 +69,8 @@ jobs:
           mkdir -p openxr && unzip -q -o .work/openxr.aar -d openxr
       - name: Build
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            . build/release.env
-            code=$QUEST_CODE; name=$QUEST_NAME; tvcode=$TV_CODE; tvname=$TV_NAME
-          else
-            code="${{ inputs.version_code }}"; name="${{ inputs.version_name }}"
-            tvcode="${{ inputs.tv_version_code }}"; tvname="${{ inputs.tv_version_name }}"
-          fi
+          code="${{ inputs.version_code }}"; name="${{ inputs.version_name }}"
+          tvcode="${{ inputs.tv_version_code }}"; tvname="${{ inputs.tv_version_name }}"
           mkdir -p dist
           ANDROID_SDK="$ANDROID_HOME" ANDROID_NDK="$ANDROID_NDK_LATEST_HOME" \
             build/build-apk.sh . .work/core "$code" "$name" "dist/PlayRoomVR-v${name}-code${code}.apk"
@@ -81,7 +78,11 @@ jobs:
             build/build-companion.sh "$tvcode" "$tvname" "dist/PlayRoomVR-TV-v${tvname}-code${tvcode}.apk"
       - uses: actions/upload-artifact@v4
         with: { name: apks, path: dist/ }
-      - name: Release (tags)
-        if: ${{ github.event_name == 'push' }}
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release create "${{ github.ref_name }}" dist/*.apk --title "PlayRoom VR for Quest ${{ github.ref_name }}" --notes "See README.md for setup." --repo "${{ github.repository }}" || gh release upload "${{ github.ref_name }}" dist/*.apk --clobber --repo "${{ github.repository }}"
+      - name: Release
+        if: ${{ inputs.release_tag != '' }}
+        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ inputs.release_tag }}" }
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "PlayRoom VR for Quest $TAG" \
+              --notes "See README.md for setup." --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" dist/*.apk --clobber --repo "$GITHUB_REPOSITORY"
