@@ -1,0 +1,255 @@
+diff --git a/shadps4-arm64-main/src/core/known_title.cpp b/shadps4-arm64-main/src/core/known_title.cpp
+index 614f195..d0e2b23 100644
+--- a/shadps4-arm64-main/src/core/known_title.cpp
++++ b/shadps4-arm64-main/src/core/known_title.cpp
+@@ -288,6 +288,12 @@ const Settings& GetSettings() {
+                 parsed.scene_detail.lod_scale = std::clamp(share, 0.1, 1.0);
+             }
+         }
++        // SHADPS4_TITLE_SPOT_SHADOW_MAP=<256..1024>: the spot lights' no larger than that.
++        if (const char* value = std::getenv("SHADPS4_TITLE_SPOT_SHADOW_MAP"); value != nullptr) {
++            const int size = std::atoi(value);
++            parsed.scene_detail.spot_shadow_map_size =
++                size == 256 || size == 512 || size == 1024 ? size : 0;
++        }
+         if (const char* value = std::getenv("SHADPS4_TITLE_SHADOW_MAP"); value != nullptr) {
+             const int size = std::atoi(value);
+             parsed.scene_detail.shadow_map_size = size == 1024 || size == 1536 ? size : 0;
+@@ -1076,6 +1082,55 @@ private:
+     double stepped{};
+ };
+ 
++/// Titles of the same engine as Astro Bot that are known only as far as their clock: The
++/// PlayRoom VR (CUSA04318) keeps the same three values (the frame rate, and the time a frame
++/// stands for in seconds and in microseconds), set by the same function, and read through
++/// getters wherever time passes. Left to itself it counts time in frames: slow motion wherever
++/// a frame takes longer than a sixtieth of a second. Here it is only told what frames take.
++struct SimpleClock {
++    const char* serial;
++    const char* name;
++    /// The function that sets the rate, and how it begins, to tell the build.
++    u64 set_rate;
++    std::array<u8, 16> set_rate_code;
++    u64 frame_rate;         // double
++    u64 frame_seconds;      // float
++    u64 frame_microseconds; // u64
++};
++
++constexpr std::array<SimpleClock, 1> SimpleClocks{{
++    {"CUSA04318", "The PlayRoom VR 1.00", 0xa53a60,
++     {0xc5, 0xfb, 0x10, 0x0d, 0x68, 0x4c, 0x3c, 0x00, 0xc5, 0xfb, 0x10, 0x15, 0x68, 0x4c, 0x3c,
++      0x00},
++     0x12c6948, 0x12c6950, 0x12c6958},
++}};
++
++std::atomic<const SimpleClock*> simple_clock{nullptr};
++VAddr simple_base{};
++
++const SimpleClock* RecogniseSimpleClock(std::span<const u8> image) {
++    const std::string_view serial = Common::ElfInfo::Instance().GameSerial();
++    for (const SimpleClock& clock : SimpleClocks) {
++        if (serial != clock.serial) {
++            continue;
++        }
++        const auto holds = [&](u64 at, const void* bytes, size_t size) {
++            return at <= image.size() && image.size() - at >= size &&
++                   std::memcmp(image.data() + at, bytes, size) == 0;
++        };
++        const double rate = 60.0;
++        const float seconds = static_cast<float>(1.0 / 60.0);
++        const u64 microseconds = 16666;
++        if (holds(clock.set_rate, clock.set_rate_code.data(), clock.set_rate_code.size()) &&
++            holds(clock.frame_rate, &rate, sizeof(rate)) &&
++            holds(clock.frame_seconds, &seconds, sizeof(seconds)) &&
++            holds(clock.frame_microseconds, &microseconds, sizeof(microseconds))) {
++            return &clock;
++        }
++    }
++    return nullptr;
++}
++
+ /// Whether the bodies the title moves by hand arrive where it sends them, for the log
+ /// (SHADPS4_TITLE_PHYSICS_WATCH=1). A body that is sent somewhere is given the speed that
+ /// takes it there in one step, worked out with the time step the library has written down
+@@ -1356,9 +1411,64 @@ void OnControllerRead() {
+     physics_watch.Look(known_base, *build);
+ }
+ 
++namespace {
++
++/// OnFrameSubmitted for a title known only as far as its clock (SimpleClock).
++void StepSimpleClock(const SimpleClock& clock) {
++    const Settings& settings = GetSettings();
++    static bool running = false;
++    static Clock::time_point last;
++    static TimeStep time_step;
++    static Clock::time_point report_time;
++    static double report_real = 0.0;
++    static u32 report_frames = 0;
++    static double step = Nominal;
++    const auto now = Clock::now();
++    if (!running) {
++        running = true;
++        last = now;
++        report_time = now;
++        LOG_INFO(Core, "{}: the title's time step {}, up to {:.1f} ms", clock.name,
++                 settings.time_step ? "follows what its frames take" : "is left alone",
++                 settings.longest_step * 1e3);
++        return;
++    }
++    const double frame = std::chrono::duration<double>(now - last).count();
++    last = now;
++    if (settings.time_step) {
++        step = time_step.Next(frame, settings.longest_step, Nominal);
++        Write<double>(simple_base + clock.frame_rate, 1.0 / step);
++        Write<float>(simple_base + clock.frame_seconds, static_cast<float>(step));
++        Write<u64>(simple_base + clock.frame_microseconds, static_cast<u64>(step * 1e6));
++    }
++    if (frame <= Stall) {
++        report_real += frame;
++        ++report_frames;
++    }
++    if (now - report_time >= std::chrono::seconds{10} && report_frames != 0) {
++        const double stepped =
++            settings.time_step ? time_step.TakeStepped() : Nominal * report_frames;
++        LOG_INFO(Core,
++                 "The title's clock: frames take {:.1f} ms ({:.1f} a second), its time step is "
++                 "{:.1f} ms, the game ran at {:.0f}% of its speed over the last {:.0f} s (it "
++                 "would have at {:.0f}% left to itself)",
++                 report_real / report_frames * 1e3, report_frames / report_real, step * 1e3,
++                 100.0 * stepped / report_real, report_real,
++                 100.0 * Nominal * report_frames / report_real);
++        report_time = now;
++        report_real = 0.0;
++        report_frames = 0;
++    }
++}
++
++} // namespace
++
+ void OnFrameSubmitted() {
+     const Build* const build = known_build.load(std::memory_order_acquire);
+     if (build == nullptr) {
++        if (const SimpleClock* clock = simple_clock.load(std::memory_order_acquire)) {
++            StepSimpleClock(*clock);
++        }
+         return;
+     }
+     const VAddr base = known_base;
+@@ -1541,6 +1651,14 @@ void Prepare() {
+ 
+ void OnGameLoaded(VAddr base, u64 size) {
+     if (!IsThisTitle()) {
++        const std::span<const u8> image{reinterpret_cast<const u8*>(base),
++                                        static_cast<size_t>(size)};
++        if (const SimpleClock* clock = RecogniseSimpleClock(image)) {
++            simple_base = base;
++            simple_clock.store(clock, std::memory_order_release);
++            LOG_INFO(Core, "{} in a build known as far as its clock: it runs by the clock, "
++                           "not by its frames", clock->name);
++        }
+         return;
+     }
+     // Asked here and nowhere else: this is the one moment at which the image is as its build
+@@ -1686,11 +1804,16 @@ bool IsSceneEnlargement(u64 pgm_hash) {
+ }
+ 
+ std::filesystem::path SceneFile(std::string_view guest_path, std::filesystem::path host_path) {
+-    if (!guest_path.ends_with(".spx") || !guest_path.starts_with("/app0/")) {
++    // Astro Bot's scene parameters are .spx files; The PlayRoom VR's, of the same engine and
++    // with the same settings, .msx files (its levels' and minigames' scene descriptions).
++    const bool astro = known_build.load(std::memory_order_acquire) != nullptr;
++    const bool playroom = simple_clock.load(std::memory_order_acquire) != nullptr;
++    if (!guest_path.starts_with("/app0/") || !((astro && guest_path.ends_with(".spx")) ||
++                                               (playroom && guest_path.ends_with(".msx")))) {
+         return host_path;
+     }
+     const Scenes::Detail& detail = GetSettings().scene_detail;
+-    if (detail.IsTitles() || known_build.load(std::memory_order_acquire) == nullptr) {
++    if (detail.IsTitles()) {
+         return host_path;
+     }
+     static std::mutex mutex;
+@@ -1712,13 +1835,14 @@ std::filesystem::path SceneFile(std::string_view guest_path, std::filesystem::pa
+     // A copy for every file the title has, by where it was found: an update's file of the
+     // same name is another one.
+     const std::filesystem::path folder =
+-        Common::FS::GetUserPath(Common::FS::PathType::CacheDir) / "CUSA12392-scenes";
++        Common::FS::GetUserPath(Common::FS::PathType::CacheDir) /
++        (std::string{Common::ElfInfo::Instance().GameSerial()} + "-scenes");
+     std::filesystem::create_directories(folder, error);
+     const std::filesystem::path copy =
+         folder / fmt::format("{:016x}-{}", std::hash<std::string>{}(key),
+                              host_path.filename().string());
+     const std::string name = host_path.filename().string();
+-    const bool base = name == "default_hmd.spx";
++    const bool base = astro && name == "default_hmd.spx";
+     const std::string adjusted = Scenes::Adjust(text, detail, base, name);
+     if (adjusted == text) {
+         // Nothing to change: the title's own file.
+diff --git a/shadps4-arm64-main/src/core/known_title_scenes.h b/shadps4-arm64-main/src/core/known_title_scenes.h
+index 9877763..1333bcb 100644
+--- a/shadps4-arm64-main/src/core/known_title_scenes.h
++++ b/shadps4-arm64-main/src/core/known_title_scenes.h
+@@ -30,6 +30,8 @@ struct Detail {
+     double lod_scale{1.0};
+     /// The largest size of the sun's shadow maps (1024 or 1536), 0 to leave the title's.
+     int shadow_map_size{0};
++    /// The largest size of the spot lights' shadow maps, 0 to leave the title's.
++    int spot_shadow_map_size{0};
+     /// false turns the title's depth pre-pass off.
+     bool depth_prepass{true};
+     /// How far away (metres) models still get the depth pre-pass, and how small they may be
+@@ -43,7 +45,8 @@ struct Detail {
+     int dark_sun{1};
+ 
+     bool IsTitles() const {
+-        return lod_scale == 1.0 && shadow_map_size == 0 && depth_prepass && dark_sun == 0 &&
++        return lod_scale == 1.0 && shadow_map_size == 0 && spot_shadow_map_size == 0 &&
++               depth_prepass && dark_sun == 0 &&
+                prepass_distance < 0.0 && prepass_radius < 0.0;
+     }
+ };
+@@ -179,6 +182,13 @@ inline std::string Adjust(std::string_view text, const Detail& detail, bool base
+                                                  : std::string{value};
+         });
+     }
++    if (detail.spot_shadow_map_size != 0) {
++        result = ReplaceValues(std::move(result), "SpotShadowMapSize", [&](std::string_view value) {
++            const int size = std::atoi(std::string{value}.c_str());
++            return size > detail.spot_shadow_map_size ? std::to_string(detail.spot_shadow_map_size)
++                                                      : std::string{value};
++        });
++    }
+     if (base && detail.prepass_distance >= 0.0) {
+         result = SetValue(std::move(result), "DepthPrePassMaxDistance",
+                           FormatNumber(detail.prepass_distance));
+diff --git a/shadps4-arm64-main/src/video_core/texture_cache/sampler.cpp b/shadps4-arm64-main/src/video_core/texture_cache/sampler.cpp
+index f356f47..050b012 100644
+--- a/shadps4-arm64-main/src/video_core/texture_cache/sampler.cpp
++++ b/shadps4-arm64-main/src/video_core/texture_cache/sampler.cpp
+@@ -37,6 +37,15 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
+                      ratio, max_anisotropy);
+         }
+     }
++    // SHADPS4_TEXTURE_LOD_BIAS=<levels>: textures with mipmaps are sampled that many levels
++    // coarser than the title asks for (less detail, less of the GPU's memory traffic).
++    static const float lod_bias_extra = [] {
++        const char* value = std::getenv("SHADPS4_TEXTURE_LOD_BIAS");
++        return value != nullptr ? std::clamp(static_cast<float>(std::atof(value)), 0.0f, 4.0f)
++                                : 0.0f;
++    }();
++    const bool mipmapped = sampler.mip_filter != AmdGpu::MipFilter::None;
++    const float lod_bias = sampler.LodBias() + (mipmapped ? lod_bias_extra : 0.0f);
+     auto border_color = LiverpoolToVK::BorderColor(sampler.border_color_type);
+     if (border_color == vk::BorderColor::eFloatCustomEXT &&
+         !instance.IsCustomBorderColorSupported()) {
+@@ -71,7 +80,7 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
+         .addressModeU = LiverpoolToVK::ClampMode(sampler.clamp_x),
+         .addressModeV = LiverpoolToVK::ClampMode(sampler.clamp_y),
+         .addressModeW = LiverpoolToVK::ClampMode(sampler.clamp_z),
+-        .mipLodBias = std::min(sampler.LodBias(), instance.MaxSamplerLodBias()),
++        .mipLodBias = std::min(lod_bias, instance.MaxSamplerLodBias()),
+         .anisotropyEnable = anisotropy_enable,
+         .maxAnisotropy = max_anisotropy,
+         .compareEnable = sampler.depth_compare_func != AmdGpu::DepthCompare::Never,

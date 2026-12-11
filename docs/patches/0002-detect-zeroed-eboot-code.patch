@@ -1,0 +1,93 @@
+diff --git a/quest-host/java/com/astrobotquest/vrhost/MainActivity.java b/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
+index 08f1a24..c745551 100644
+--- a/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
++++ b/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
+@@ -804,6 +804,9 @@ public class MainActivity extends Activity
+                 return;
+             }
+             String described = gameDescriptionProblem(eboot.getParentFile());
++            if (described == null) {
++                described = ebootCodeProblem(eboot);
++            }
+             if (described != null) {
+                 setupFailed = true;
+                 setupStatus = described;
+@@ -963,6 +966,78 @@ public class MainActivity extends Activity
+                 + "description (it does not start with PSF)." + fix;
+     }
+ 
++    /**
++     * What is wrong with the game's executable, or null if nothing found: a dump whose
++     * decryption failed leaves the executable's code segment all zeros (seen with a dump of
++     * CUSA04318), and the emulator then runs into nothing and stops with no word of why.
++     * Samples the first executable segment of eboot.bin (a fake-signed SELF or a plain ELF).
++     */
++    private static String ebootCodeProblem(File eboot) {
++        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(eboot, "r")) {
++            java.nio.ByteBuffer head = java.nio.ByteBuffer.allocate(0x1000)
++                    .order(java.nio.ByteOrder.LITTLE_ENDIAN);
++            f.getChannel().read(head, 0);
++            long elf = 0;
++            int segments = 0;
++            boolean self = head.getInt(0) == 0x1D3D154F;
++            if (self) {
++                segments = head.getShort(0x18) & 0xffff;
++                elf = 0x20 + 0x20L * segments;
++            } else if (head.getInt(0) != 0x464C457F) {
++                return null;
++            }
++            if (elf + 0x40 > 0x1000) {
++                return null;
++            }
++            long phoff = head.getLong((int) elf + 0x20);
++            int phnum = head.getShort((int) elf + 0x38) & 0xffff;
++            for (int i = 0; i < phnum; i++) {
++                int ph = (int) (elf + phoff + 56L * i);
++                if (ph + 56 > 0x1000) {
++                    return null;
++                }
++                if (head.getInt(ph) != 1 || (head.getInt(ph + 4) & 1) == 0) {
++                    continue; // not an executable PT_LOAD
++                }
++                long offset = head.getLong(ph + 8), size = head.getLong(ph + 32);
++                if (self) {
++                    offset = -1;
++                    for (int s = 0; s < segments; s++) {
++                        long flags = head.getLong(0x20 + 0x20 * s);
++                        if ((flags & 0x800) != 0 && ((flags >> 20) & 0xfff) == i) {
++                            offset = head.getLong(0x20 + 0x20 * s + 8);
++                            size = head.getLong(0x20 + 0x20 * s + 16);
++                            break;
++                        }
++                    }
++                    if (offset < 0) {
++                        return null;
++                    }
++                }
++                if (size < 0x10000 || offset + size > f.length()) {
++                    return null;
++                }
++                byte[] chunk = new byte[4096];
++                for (int k = 0; k < 64; k++) {
++                    f.seek(offset + (size - chunk.length) * k / 63);
++                    f.readFully(chunk);
++                    for (byte b : chunk) {
++                        if (b != 0) {
++                            return null;
++                        }
++                    }
++                }
++                return "The game's executable in\n" + eboot.getParent() + "\nhas no code in it "
++                        + "(eboot.bin's code is all zeros): the dump did not decrypt it.\n\n"
++                        + "Dump the game from your PS4 again (with decryption on) and copy the "
++                        + "new folder over this one, then start this app again.";
++            }
++        } catch (IOException | RuntimeException e) {
++            // Unreadable here: the emulator says what it makes of it.
++        }
++        return null;
++    }
++
+     /**
+      * The game to run under a place games are kept: CUSA12392 if present (CUSA12431, the
+      * American release), otherwise the first folder with an eboot.bin, the place itself

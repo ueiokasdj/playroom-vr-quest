@@ -1,0 +1,46 @@
+diff --git a/quest-host/java/com/astrobotquest/vrhost/MainActivity.java b/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
+index eccced5..08f1a24 100644
+--- a/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
++++ b/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
+@@ -87,7 +87,7 @@ public class MainActivity extends Activity
+      * the headset is on its cable (the two above need adb). These folders of it first, then
+      * the rest. The app may look there once the player has allowed it access to all files.
+      */
+-    private static final String[] STORAGE_FIRST = {"AstroQuest", "Download", "Documents"};
++    private static final String[] STORAGE_FIRST = {"PlayRoomVR", "AstroQuest", "Download", "Documents"};
+     /** How far below a place the game's folder may be, and how many folders are opened for it. */
+     private static final int GAME_DEPTH = 3, GAME_FOLDERS = 3000;
+ 
+@@ -971,7 +971,9 @@ public class MainActivity extends Activity
+      * (-UPDATE, -patch, -mods) are not games: the emulator lays them over the game beside them.
+      */
+     private File findGame(File games) {
+-        for (String serial : new String[] {"CUSA12392", "CUSA12431"}) {
++        // The PlayRoom VR first (CUSA04318, Europe; the other regions' serials are added as
++        // players report them), then ASTRO BOT.
++        for (String serial : new String[] {"CUSA04318", "CUSA12392", "CUSA12431"}) {
+             File preferred = new File(games, serial + "/eboot.bin");
+             if (preferred.isFile()) {
+                 return preferred;
+@@ -1047,8 +1049,9 @@ public class MainActivity extends Activity
+         String found = packageSeen == null ? "No game found." : "The app found a package (.pkg), "
+                 + "but it plays the unpacked game: the PC package's launcher unpacks it.";
+         return found + "\n\n"
+-                + "With the headset on a computer's cable, copy the game's folder (CUSA12392, the "
+-                + "one with eboot.bin in it) into a folder named AstroQuest in the headset's "
++                + "With the headset on a computer's cable, copy the game's folder (CUSA04318 for "
++                + "The PlayRoom VR, the one with eboot.bin in it) into a folder named PlayRoomVR in "
++                + "the headset's "
+                 + "storage.\n\n"
+                 + (storage ? "Then press A (cross on a gamepad) to look again."
+                         : "Then press A (cross on a gamepad), and allow this app access to all "
+diff --git a/quest-host/res/values/strings.xml b/quest-host/res/values/strings.xml
+index ec9d3d6..2fa1737 100644
+--- a/quest-host/res/values/strings.xml
++++ b/quest-host/res/values/strings.xml
+@@ -1,4 +1,4 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">Astro VR Host</string>
++    <string name="app_name">PlayRoom VR Host</string>
+ </resources>

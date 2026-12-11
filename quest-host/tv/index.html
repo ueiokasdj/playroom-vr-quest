@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PlayRoom VR TV</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --p1: #3b82f6; --p2: #ef4444; --p3: #22c55e; --p4: #ec4899; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #000; color: #eee;
+    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #screen, #video { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; }
+  #bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 8px; align-items: center;
+    padding: 10px 14px; background: linear-gradient(#000c, #0000); transition: opacity .4s; z-index: 2; }
+  #bar.hidden { opacity: 0; pointer-events: none; }
+  #title { font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status { color: #aaa; font-size: 14px; }
+  button { font: inherit; color: #fff; background: #ffffff1f; border: 1px solid #ffffff33;
+    border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { background: #ffffff33; }
+  button:focus-visible { outline: 2px solid #fff; }
+  #message { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 10px; text-align: center; padding: 24px; color: #bbb; z-index: 1; }
+  #message h1 { font-size: 24px; color: #fff; margin: 0; }
+  #message p { margin: 0; max-width: 34em; }
+  #players { position: fixed; right: 14px; top: 56px; width: min(560px, calc(100% - 28px));
+    background: #111e; border: 1px solid #333; border-radius: 12px; padding: 14px; z-index: 3;
+    display: none; max-height: calc(100% - 70px); overflow: auto; backdrop-filter: blur(8px); }
+  #players.open { display: block; }
+  #players h2 { margin: 0 0 4px; font-size: 18px; }
+  #players .hint { color: #999; font-size: 13px; margin: 0 0 12px; }
+  .pad { padding: 10px 0; border-top: 1px solid #2a2a2a; }
+  .pad { display: flex; align-items: center; gap: 10px; }
+  .pad .who { width: 96px; flex: none; }
+  .pad button { font: inherit; font-size: 13px; color: #fff; background: #2c3e66; border: 1px solid #557; border-radius: 8px; padding: 6px 10px; }
+  .pad .taken { flex: 1; color: #ccc; padding: 6px 8px; border: 1px dashed #444; border-radius: 8px; }
+  .pad.yours { background: #ffffff10; border-radius: 10px; padding-left: 8px; padding-right: 8px; }
+  .you { font-size: 20px; font-weight: 700; padding: 10px 12px; border-radius: 10px; background: #333; margin-bottom: 10px; }
+  .you.p0 { background: var(--p1); } .you.p1 { background: var(--p2); }
+  .you.p2 { background: var(--p3); } .you.p3 { background: var(--p4); }
+  .you-chip { font-weight: 700; outline: 2px solid #fff; }
+  .pad select { flex: 1; min-width: 0; }
+  .pad .device { font-weight: 600; }
+  .pad .name { color: #aaa; font-size: 13px; }
+  .pad .mine { color: #8ab4ff; font-size: 12px; margin-left: 6px; }
+  select { font: inherit; color: #fff; background: #222; border: 1px solid #555; border-radius: 8px;
+    padding: 6px 8px; }
+  select.p0 { background: var(--p1); } select.p1 { background: var(--p2); }
+  select.p2 { background: var(--p3); } select.p3 { background: var(--p4); }
+  .controls { width: 100%; display: flex; align-items: center; gap: 8px; color: #aaa; font-size: 13px; }
+  #pads { display: flex; gap: 6px; }
+  .chip { font-size: 12px; padding: 3px 8px; border-radius: 99px; background: #333; }
+  .chip.p0 { background: var(--p1); } .chip.p1 { background: var(--p2); }
+  .chip.p2 { background: var(--p3); } .chip.p3 { background: var(--p4); }
+  #badge { position: fixed; left: 12px; bottom: 12px; z-index: 2; font-weight: 700; font-size: 15px;
+    padding: 5px 12px; border-radius: 99px; background: #000a; border: 2px solid #fff8; display: none; }
+  #badge.p0 { background: var(--p1); } #badge.p1 { background: var(--p2); }
+  #badge.p2 { background: var(--p3); } #badge.p3 { background: var(--p4); }
+  #keys { color: #888; font-size: 12px; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="screen"></canvas><video id="video" muted playsinline autoplay></video></div>
+<div id="message"><h1>PlayRoom VR TV</h1><p id="message-text">Connecting to the headset…</p></div>
+<div id="badge"></div>
+<div id="bar">
+  <div id="title">PlayRoom VR TV</div>
+  <div id="pads"></div>
+  <div id="status"></div>
+  <button id="players-button" title="Choose who plays as which player">Players</button>
+  <button id="sound-button" title="Sound">🔈 Tap for sound</button>
+  <button id="full-button" title="Full screen">⛶</button>
+</div>
+<div id="players" role="dialog" aria-label="Players">
+  <h2>Players</h2>
+  <div id="you" class="you"></div>
+  <p class="hint">This device is one player. Pick its controller from the free ones: those paired to the
+    Quest (gamepads, and Touch when the VR player uses a gamepad) and those on this device. You change only your own
+    player. The VR player is player 1; their controller is chosen in the headset before the game starts.</p>
+  <div id="player-list"></div>
+  <div id="keys">Keyboard: WASD stick, arrows d-pad, K ✕, L ○, J □, I △, Q L1, E R1, 1 L2, 3 R2,
+    Enter Options, T touchpad.</div>
+</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const canvas = $("screen"), video = $("video"), ctx = canvas.getContext("2d");
+const PLAYER_NAMES = ["Player 1", "Player 2", "Player 3", "Player 4"];
+let ws = null, prefix = "", seat = -1, roster = null, frames = 0, bytes = 0, lastPicture = 0;
+let decoder = null;            // the active decoder (WebCodecs or MSE)
+let streamSize = null;         // {w, h}
+let wantKey = true;
+
+// ---------------------------------------------------------------- H.264 bits
+function nalUnits(data) {      // Annex B -> [Uint8Array nal]
+  const out = []; let start = -1;
+  for (let i = 0; i + 2 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+      if (start >= 0) out.push(data.subarray(start, i > 0 && data[i - 1] === 0 ? i - 1 : i));
+      start = i + 3; i += 2;
+    }
+  }
+  if (start >= 0) out.push(data.subarray(start));
+  return out.filter((n) => n.length > 0);
+}
+const hex2 = (b) => b.toString(16).padStart(2, "0");
+
+// ---------------------------------------------------------------- WebCodecs
+class CodecsDecoder {
+  constructor() { this.codec = null; this.dec = null; }
+  feed(key, time, data) {
+    if (key) {
+      const sps = nalUnits(data).find((n) => (n[0] & 31) === 7);
+      if (sps) {
+        const codec = "avc1." + hex2(sps[1]) + hex2(sps[2]) + hex2(sps[3]);
+        if (!this.dec || this.dec.state === "closed" || codec !== this.codec) this.open(codec);
+      }
+    }
+    if (!this.dec || this.dec.state !== "configured") return false;
+    if (this.dec.decodeQueueSize > 4 && !key) return true;   // behind: skip until it catches up
+    this.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: time, data }));
+    return true;
+  }
+  open(codec) {
+    if (this.dec && this.dec.state !== "closed") this.dec.close();
+    this.codec = codec;
+    this.dec = new VideoDecoder({
+      output: (frame) => {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+        }
+        ctx.drawImage(frame, 0, 0); frame.close(); shown();
+      },
+      error: (e) => { console.warn("decoder", e); requestKey(); },
+    });
+    this.dec.configure({ codec, optimizeForLatency: true});
+    canvas.style.display = "block"; video.style.display = "none";
+  }
+  close() { if (this.dec && this.dec.state !== "closed") this.dec.close(); }
+}
+
+// ---------------------------------------------------------------- MSE (fragmented MP4)
+function box(type, ...parts) {
+  let size = 8; for (const p of parts) size += p.length;
+  const out = new Uint8Array(size), v = new DataView(out.buffer);
+  v.setUint32(0, size); for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let o = 8; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+function bytesOf(...vals) {    // [size, value] pairs, big endian
+  let n = 0; for (const [s] of vals) n += s;
+  const out = new Uint8Array(n), v = new DataView(out.buffer); let o = 0;
+  for (const [s, x] of vals) {
+    if (s === 1) v.setUint8(o, x); else if (s === 2) v.setUint16(o, x);
+    else if (s === 4) v.setUint32(o, x >>> 0);
+    else if (s === 8) { v.setUint32(o, Math.floor(x / 4294967296)); v.setUint32(o + 4, x >>> 0); }
+    o += s;
+  }
+  return out;
+}
+const full = (type, version, flags, ...parts) => box(type, bytesOf([1, version], [1, flags >> 16], [2, flags & 0xffff]), ...parts);
+const zeros = (n) => new Uint8Array(n);
+const MATRIX = bytesOf([4, 0x10000], [4, 0], [4, 0], [4, 0], [4, 0x10000], [4, 0], [4, 0], [4, 0], [4, 0x40000000]);
+function initSegment(w, h, sps, pps) {
+  const avcC = box("avcC", bytesOf([1, 1], [1, sps[1]], [1, sps[2]], [1, sps[3]], [1, 0xff], [1, 0xe1], [2, sps.length]),
+    sps, bytesOf([1, 1], [2, pps.length]), pps);
+  const avc1 = box("avc1", zeros(6), bytesOf([2, 1], [2, 0], [2, 0], [4, 0], [4, 0], [4, 0], [2, w], [2, h],
+    [4, 0x480000], [4, 0x480000], [4, 0], [2, 1]), zeros(32), bytesOf([2, 0x18], [2, 0xffff]), avcC);
+  const stbl = box("stbl", full("stsd", 0, 0, bytesOf([4, 1]), avc1), full("stts", 0, 0, bytesOf([4, 0])),
+    full("stsc", 0, 0, bytesOf([4, 0])), full("stsz", 0, 0, bytesOf([4, 0], [4, 0])), full("stco", 0, 0, bytesOf([4, 0])));
+  const minf = box("minf", full("vmhd", 0, 1, zeros(8)), box("dinf", full("dref", 0, 0, bytesOf([4, 1]), full("url ", 0, 1))), stbl);
+  const mdia = box("mdia", full("mdhd", 0, 0, bytesOf([4, 0], [4, 0], [4, 90000], [4, 0], [2, 0x55c4], [2, 0])),
+    full("hdlr", 0, 0, bytesOf([4, 0]), new TextEncoder().encode("vide"), zeros(12), new TextEncoder().encode("TV\0")), minf);
+  const tkhd = full("tkhd", 0, 3, bytesOf([4, 0], [4, 0], [4, 1], [4, 0], [4, 0], [4, 0], [4, 0], [2, 0], [2, 0], [2, 0], [2, 0]),
+    MATRIX, bytesOf([4, w * 65536], [4, h * 65536]));
+  const mvhd = full("mvhd", 0, 0, bytesOf([4, 0], [4, 0], [4, 1000], [4, 0], [4, 0x10000], [2, 0x100], [2, 0], [4, 0], [4, 0]),
+    MATRIX, zeros(24), bytesOf([4, 2]));
+  const mvex = box("mvex", full("trex", 0, 0, bytesOf([4, 1], [4, 1], [4, 0], [4, 0], [4, 0])));
+  const ftyp = box("ftyp", new TextEncoder().encode("isom"), bytesOf([4, 0x200]), new TextEncoder().encode("isomiso6avc1mp41"));
+  const moov = box("moov", mvhd, box("trak", tkhd, mdia), mvex);
+  const out = new Uint8Array(ftyp.length + moov.length); out.set(ftyp); out.set(moov, ftyp.length); return out;
+}
+function mediaSegment(seq, time, duration, key, sample) {
+  const trunFor = (offset) => full("trun", 0, 0x000701, bytesOf([4, 1], [4, offset], [4, duration], [4, sample.length],
+    [4, key ? 0x02000000 : 0x01010000]));
+  const make = (offset) => box("moof", full("mfhd", 0, 0, bytesOf([4, seq])),
+    box("traf", full("tfhd", 0, 0x020000, bytesOf([4, 1])), full("tfdt", 1, 0, bytesOf([8, time])), trunFor(offset)));
+  const moofSize = make(0).length;
+  const moof = make(moofSize + 8), mdat = box("mdat", sample);
+  const out = new Uint8Array(moof.length + mdat.length); out.set(moof); out.set(mdat, moof.length); return out;
+}
+class MseDecoder {
+  constructor() {
+    this.MS = window.ManagedMediaSource || window.MediaSource;
+    this.ms = null; this.sb = null; this.queue = []; this.seq = 1; this.first = null; this.lastTime = 0;
+    this.sps = null; this.pps = null; this.codec = null;
+  }
+  feed(key, time, data) {
+    const nals = nalUnits(data);
+    const samples = [];
+    for (const n of nals) {
+      const t = n[0] & 31;
+      if (t === 7) this.sps = n; else if (t === 8) this.pps = n; else if (t !== 9) samples.push(n);
+    }
+    if (key && this.sps && this.pps) {
+      const codec = "avc1." + hex2(this.sps[1]) + hex2(this.sps[2]) + hex2(this.sps[3]);
+      if (!this.ms || codec !== this.codec || this.size !== streamSize) this.open(codec);
+    }
+    if (!this.ms || this.first === null && !key) return !!this.ms;
+    let length = 0; for (const n of samples) length += 4 + n.length;
+    const sample = new Uint8Array(length), v = new DataView(sample.buffer); let o = 0;
+    for (const n of samples) { v.setUint32(o, n.length); sample.set(n, o + 4); o += 4 + n.length; }
+    if (this.first === null) this.first = time;
+    let t = Math.round((time - this.first) * 0.09);
+    if (t <= this.lastTime && this.seq > 1) t = this.lastTime + 1;
+    this.lastTime = t;
+    this.append(mediaSegment(this.seq++, t, 3000, key, sample));
+    return true;
+  }
+  open(codec) {
+    this.close();
+    this.codec = codec; this.size = streamSize; this.seq = 1; this.first = null; this.lastTime = 0; this.queue = [];
+    const init = initSegment(streamSize.w, streamSize.h, this.sps, this.pps);
+    this.ms = new this.MS();
+    video.disableRemotePlayback = true;
+    video.src = URL.createObjectURL(this.ms);
+    this.queue.push(init);
+    this.ms.addEventListener("sourceopen", () => {
+      try {
+        this.sb = this.ms.addSourceBuffer('video/mp4; codecs="' + codec + '"');
+        this.sb.mode = "segments";
+        this.sb.addEventListener("updateend", () => this.pump());
+        this.pump();
+      } catch (e) { fail("This browser cannot play the stream (" + e.message + ")."); }
+    });
+    video.style.display = "block"; canvas.style.display = "none";
+    video.play().catch(() => {});
+  }
+  append(segment) { this.queue.push(segment); if (this.queue.length > 90) this.queue.splice(1, 30); this.pump(); }
+  pump() {
+    if (!this.sb || this.sb.updating || !this.queue.length) return;
+    try { this.sb.appendBuffer(this.queue.shift()); } catch (e) { console.warn(e); requestKey(); }
+  }
+  tick() {          // stay at the live edge
+    if (!this.sb || !video.buffered.length) return;
+    const end = video.buffered.end(video.buffered.length - 1);
+    const behind = end - video.currentTime;
+    if (behind > 0.3 || video.currentTime < video.buffered.start(0)) video.currentTime = Math.max(0, end - 0.03);
+    else video.playbackRate = behind > 0.12 ? 1.25 : behind > 0.07 ? 1.08 : 1.0;
+    if (video.paused) video.play().catch(() => {});
+    if (!this.sb.updating && video.currentTime > 20 && video.buffered.start(0) < video.currentTime - 15) {
+      try { this.sb.remove(0, video.currentTime - 10); } catch (e) {}
+    }
+  }
+  close() {
+    if (this.ms && this.ms.readyState === "open") { try { this.ms.endOfStream(); } catch (e) {} }
+    this.ms = null; this.sb = null;
+  }
+}
+if (video.requestVideoFrameCallback) {
+  const onFrame = () => { shown(); video.requestVideoFrameCallback(onFrame); };
+  video.requestVideoFrameCallback(onFrame);
+} else video.addEventListener("timeupdate", () => shown());
+
+// ---------------------------------------------------------------- connection
+function makeDecoder() {
+  if (window.VideoDecoder && window.isSecureContext) return new CodecsDecoder();
+  if (window.ManagedMediaSource || window.MediaSource) return new MseDecoder();
+  return null;
+}
+function requestKey() { wantKey = true; if (ws && ws.readyState === 1) ws.send(new Uint8Array([0x13])); }
+function setMessage(text) { $("message").style.display = text ? "flex" : "none"; if (text) $("message-text").textContent = text; }
+function fail(text) { setMessage(text); }
+function shown() { if (!lastPicture) setMessage(""); lastPicture = performance.now(); frames++; }
+
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { sayWho(); setMessage(lastPicture ? "" : "Waiting for the TV picture… Start The PlayRoom VR in the headset."); sentNames.clear(); requestKey(); };
+  ws.onclose = () => {
+    setMessage("The headset is not reachable. Trying again…"); lastPicture = 0;
+    if (decoder) decoder.close(); decoder = null;
+    setTimeout(connect, 1500);
+  };
+  ws.onmessage = (event) => {
+    if (typeof event.data === "string") { onText(JSON.parse(event.data)); return; }
+    const data = new Uint8Array(event.data);
+    if (data[0] === 0x01) {
+      streamSize = { w: data[1] << 8 | data[2], h: data[3] << 8 | data[4] };
+      if (decoder) decoder.close();
+      decoder = makeDecoder();
+      if (!decoder) fail("This browser cannot show video. Try Chrome, Edge or Firefox.");
+      wantKey = true;
+    } else if (data[0] === 0x02 && decoder) {
+      const key = (data[1] & 1) !== 0;
+      const view = new DataView(data.buffer, data.byteOffset);
+      const time = view.getUint32(2) * 4294967296 + view.getUint32(6);
+      bytes += data.length;
+      if (wantKey && !key) return;
+      wantKey = false;
+      try { if (!decoder.feed(key, time, data.subarray(10))) requestKey(); }
+      catch (e) { console.warn(e); requestKey(); }
+    } else if (data[0] === 0x03) {
+      bytes += data.length;
+      playSound(data.subarray(9));
+    }
+  };
+}
+// ---------------------------------------------------------------- sound
+// 20 ms chunks of 24 kHz stereo, played back to back a little ahead of now. Browsers only
+// start sound after a click, tap or key press on the page.
+let audioCtx = null, audioAt = 0, sounds = 0;
+let soundOn = localStorage.getItem("playroom-tv-sound") !== "off";
+function unlockSound() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+    if (audioCtx.state === "suspended") audioCtx.resume();
+  } catch (e) { console.warn(e); }
+  drawSound();
+}
+function drawSound() {
+  const b = $("sound-button");
+  const running = audioCtx && audioCtx.state === "running";
+  b.textContent = !soundOn ? "🔇" : running ? "🔊" : "🔈 Tap for sound";
+  b.title = !soundOn ? "Sound off: turn on" : running ? "Sound on: turn off" : "Press to hear the game";
+}
+function playSound(pcm) {
+  if (!soundOn || !audioCtx || audioCtx.state !== "running" || pcm.length < 4) return;
+  const frames = pcm.length >> 2;
+  const buffer = audioCtx.createBuffer(2, frames, 24000);
+  const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  for (let i = 0; i < frames; i++) { left[i] = view.getInt16(i * 4, true) / 32768; right[i] = view.getInt16(i * 4 + 2, true) / 32768; }
+  const source = audioCtx.createBufferSource();
+  source.buffer = buffer; source.connect(audioCtx.destination);
+  const now = audioCtx.currentTime;
+  // Too close (a gap) or too far behind (a delay that grew): start again 60 ms ahead.
+  if (audioAt < now + 0.01 || audioAt > now + 0.25) audioAt = now + 0.06;
+  source.start(audioAt); audioAt += buffer.duration; sounds++;
+}
+for (const type of ["click", "keydown", "touchend"]) addEventListener(type, unlockSound, { capture: true });
+
+// Who this browser is for good: its gamepads keep the player places they were put in.
+function sayWho() {
+  let id = localStorage.getItem("playroom-tv-id");
+  if (!id) {
+    id = Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+    localStorage.setItem("playroom-tv-id", id);
+  }
+  const ua = navigator.userAgent;
+  const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iPhone/iPad" : /Windows/.test(ua) ? "Windows"
+    : /Mac OS/.test(ua) ? "Mac" : /CrOS/.test(ua) ? "Chromebook" : /Linux/.test(ua) ? "Linux" : "";
+  const device = localStorage.getItem("playroom-tv-name") || ("Browser" + (os ? " on " + os : ""));
+  const e = new TextEncoder(), i = e.encode(id), n = e.encode(device.slice(0, 60));
+  const msg = new Uint8Array(3 + i.length + n.length);
+  msg[0] = 0x14; msg[1] = i.length; msg.set(i, 2); msg[2 + i.length] = n.length; msg.set(n, 3 + i.length);
+  ws.send(msg);
+}
+function onText(msg) {
+  if (msg.type === "you") { prefix = msg.prefix; seat = msg.seat; drawPlayers(); }
+  if (msg.type === "players") { roster = msg; drawPlayers(); }
+}
+
+// ---------------------------------------------------------------- players screen
+// Every browser, phone and TV is one player (its "place"): it picks the controller that player plays
+// with, out of the free ones paired to the headset and the ones on this device. Nobody else's.
+function deviceLabel(c) {
+  return c.name + (c.local ? " · on the Quest" : mine(c) ? " · this device" : c.device ? " · " + c.device : "");
+}
+function mine(c) { return !!prefix && c.key.startsWith(prefix); }
+function drawPlayers() {
+  if (!roster) return;
+  $("title").textContent = roster.name ? "PlayRoom VR TV · " + roster.name : "PlayRoom VR TV";
+  const list = $("player-list"); list.textContent = "";
+  const chips = $("pads"); chips.textContent = "";
+  const controllers = roster.controllers || [];
+  const seats = roster.seats || [];
+  const held = seat >= 0 ? controllers.find((c) => c.player === seat) : null;
+  // Which player this device is: shown big, here and in the corner.
+  const you = $("you");
+  you.className = seat >= 0 ? "you p" + seat : "you";
+  you.textContent = seat >= 0 ? "You are " + PLAYER_NAMES[seat] + (held ? " · " + held.name : " · pick your controller below")
+    : "You are watching: every player place is taken";
+  const badge = $("badge");
+  badge.style.display = "block";
+  badge.className = seat >= 0 ? "p" + seat : "";
+  badge.textContent = seat >= 0 ? "You: " + PLAYER_NAMES[seat] : "You: watching";
+  const youChip = document.createElement("span");
+  youChip.className = "chip you-chip" + (seat >= 0 ? " p" + seat : "");
+  youChip.textContent = seat >= 0 ? "You: P" + (seat + 1) : "You: watching";
+  chips.append(youChip);
+  // What this device may pick: free controllers on the Quest and its own.
+  const free = controllers.filter((c) => c.player < 0 && c.key !== "headset" && (c.local || mine(c)));
+  for (let p = 0; p < 4; p++) {
+    const holder = controllers.find((c) => c.player === p);
+    const row = document.createElement("div"); row.className = "pad" + (p === seat ? " yours" : "");
+    const label = document.createElement("div"); label.className = "who";
+    const title = document.createElement("div"); title.className = "device"; title.textContent = PLAYER_NAMES[p];
+    title.style.color = getComputedStyle(document.documentElement).getPropertyValue("--p" + (p + 1));
+    const owner = document.createElement("div"); owner.className = "name";
+    owner.textContent = p === seat ? "you" : p === 0 ? "VR player" : seats[p] || "free";
+    label.append(title, owner);
+    row.append(label);
+    if (p === seat) {
+      const select = document.createElement("select");
+      select.title = "Your controller as " + PLAYER_NAMES[p];
+      const none = document.createElement("option"); none.value = ""; none.textContent = "No controller"; select.append(none);
+      for (const c of (holder ? [holder] : []).concat(free)) {
+        const option = document.createElement("option");
+        option.value = c.key;
+        option.textContent = deviceLabel(c);
+        select.append(option);
+      }
+      select.value = holder ? holder.key : "";
+      select.className = "p" + p;
+      select.onchange = () => {
+        if (select.value) assign(select.value, p);
+        else if (holder) assign(holder.key, -1);
+      };
+      row.append(select);
+      const tag = document.createElement("span"); tag.className = "chip p" + p; tag.textContent = "You";
+      row.append(tag);
+    } else {
+      // Somebody else's place (or the VR player's): only they change it.
+      const taken = document.createElement("div"); taken.className = "taken";
+      taken.textContent = holder ? holder.name : p === 0 || seats[p] ? "no controller" : "nobody";
+      row.append(taken);
+      if (p >= 1 && !seats[p]) {
+        const move = document.createElement("button"); move.textContent = "Play as P" + (p + 1);
+        move.title = "Be " + PLAYER_NAMES[p] + " instead";
+        move.onclick = () => { if (ws && ws.readyState === 1) ws.send(new Uint8Array([0x16, p])); };
+        row.append(move);
+      }
+    }
+    list.append(row);
+    if (holder) {
+      const chip = document.createElement("span"); chip.className = "chip p" + p;
+      chip.textContent = "P" + (p + 1) + " " + holder.name;
+      chips.append(chip);
+    }
+  }
+  const note = document.createElement("div"); note.className = "name";
+  note.textContent = free.length ? "Free controllers you can pick: " + free.map(deviceLabel).join(", ")
+    : "No free controllers: pair a gamepad to this device or to the Quest.";
+  list.append(note);
+}
+function assign(key, player) {
+  const k = new TextEncoder().encode(key);
+  const msg = new Uint8Array(3 + k.length); msg[0] = 0x11; msg[1] = k.length; msg.set(k, 2);
+  msg[2 + k.length] = player & 0xff;
+  if (ws && ws.readyState === 1) ws.send(msg);
+}
+$("sound-button").onclick = () => {
+  if (audioCtx && audioCtx.state === "running") { soundOn = !soundOn; localStorage.setItem("playroom-tv-sound", soundOn ? "on" : "off"); }
+  else soundOn = true;
+  unlockSound();
+};
+$("players-button").onclick = () => $("players").classList.toggle("open");
+$("full-button").onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen().catch(() => {});
+};
+
+// ---------------------------------------------------------------- gamepads
+const B = { L3: 0x2, R3: 0x4, Options: 0x8, Up: 0x10, Right: 0x20, Down: 0x40, Left: 0x80, L2: 0x100, R2: 0x200,
+  L1: 0x400, R1: 0x800, Triangle: 0x1000, Circle: 0x2000, Cross: 0x4000, Square: 0x8000, TouchPad: 0x100000 };
+const STANDARD = [B.Cross, B.Circle, B.Square, B.Triangle, B.L1, B.R1, B.L2, B.R2, B.TouchPad, B.Options,
+  B.L3, B.R3, B.Up, B.Down, B.Left, B.Right, 0, B.TouchPad];
+const KEYS = { KeyK: B.Cross, KeyL: B.Circle, KeyJ: B.Square, KeyI: B.Triangle, KeyQ: B.L1, KeyE: B.R1,
+  Digit1: B.L2, Digit3: B.R2, Enter: B.Options, KeyT: B.TouchPad, ArrowUp: B.Up, ArrowDown: B.Down,
+  ArrowLeft: B.Left, ArrowRight: B.Right };
+const KEYBOARD_ID = 9;
+const held = new Set(); let keyboardUsed = false;
+addEventListener("keydown", (e) => {
+  if (KEYS[e.code] !== undefined || /^Key[WASD]$/.test(e.code)) { held.add(e.code); keyboardUsed = true; e.preventDefault(); }
+});
+addEventListener("keyup", (e) => held.delete(e.code));
+addEventListener("blur", () => held.clear());
+const axis = (v) => Math.max(0, Math.min(255, Math.round((v + 1) * 127.5)));
+const sentNames = new Map();
+function readPads() {
+  const pads = [];
+  for (const gp of navigator.getGamepads ? navigator.getGamepads() : []) {
+    if (!gp || !gp.connected) continue;
+    let buttons = 0;
+    gp.buttons.forEach((b, i) => { if ((b.pressed || b.value > 0.5) && STANDARD[i]) buttons |= STANDARD[i]; });
+    const a = gp.axes;
+    const trigger = (i) => gp.buttons[i] ? Math.round(gp.buttons[i].value * 255) : 0;
+    pads.push({ id: gp.index & 7, name: gp.id.replace(/\s*\(.*$/, "") || "Gamepad", buttons,
+      lx: axis(a[0] || 0), ly: axis(a[1] || 0), rx: axis(a[2] || 0), ry: axis(a[3] || 0), l2: trigger(6), r2: trigger(7) });
+  }
+  if (keyboardUsed) {
+    let buttons = 0; for (const k of held) buttons |= KEYS[k] || 0;
+    const x = (held.has("KeyD") ? 1 : 0) - (held.has("KeyA") ? 1 : 0);
+    const y = (held.has("KeyS") ? 1 : 0) - (held.has("KeyW") ? 1 : 0);
+    pads.push({ id: KEYBOARD_ID, name: "Keyboard", buttons, lx: axis(x), ly: axis(y), rx: 128, ry: 128,
+      l2: held.has("Digit1") ? 255 : 0, r2: held.has("Digit3") ? 255 : 0 });
+  }
+  return pads;
+}
+function sendPads() {
+  if (!ws || ws.readyState !== 1) return;
+  const pads = readPads();
+  if (!pads.length) return;
+  for (const p of pads) {
+    if (sentNames.get(p.id) !== p.name) {
+      const n = new TextEncoder().encode(p.name.slice(0, 60));
+      const m = new Uint8Array(3 + n.length); m[0] = 0x12; m[1] = p.id; m[2] = n.length; m.set(n, 3);
+      ws.send(m); sentNames.set(p.id, p.name);
+    }
+  }
+  const msg = new Uint8Array(2 + pads.length * 11), v = new DataView(msg.buffer);
+  msg[0] = 0x10; msg[1] = pads.length;
+  pads.forEach((p, i) => {
+    const o = 2 + i * 11;
+    msg[o] = p.id; v.setUint32(o + 1, p.buttons, true);
+    msg.set([p.lx, p.ly, p.rx, p.ry, p.l2, p.r2], o + 5);
+  });
+  ws.send(msg);
+}
+setInterval(sendPads, 1000 / 60);
+
+// ---------------------------------------------------------------- status, bar
+let barTimer = 0;
+function showBar() { $("bar").classList.remove("hidden"); clearTimeout(barTimer); barTimer = setTimeout(() => { if (!$("players").classList.contains("open") && lastPicture) $("bar").classList.add("hidden"); }, 3000); }
+addEventListener("mousemove", showBar); addEventListener("touchstart", showBar); showBar();
+setInterval(() => {
+  if (decoder && decoder.tick) decoder.tick();
+}, 100);
+let lastFrames = 0, lastBytes = 0;
+setInterval(() => {
+  drawSound();
+  const fps = frames - lastFrames, kbps = Math.round((bytes - lastBytes) * 8 / 1000);
+  lastFrames = frames; lastBytes = bytes;
+  $("status").textContent = lastPicture ? fps + " fps · " + kbps + " kbit/s" : "";
+  if (lastPicture && performance.now() - lastPicture > 3000 && ws && ws.readyState === 1) {
+    setMessage("The game shows nothing on the TV right now."); lastPicture = 0;
+  }
+}, 1000);
+connect();
+</script>
+</body>
+</html>

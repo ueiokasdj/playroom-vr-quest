@@ -1,0 +1,99 @@
+diff --git a/shadps4-arm64-main/src/core/libraries/vr_tracker/vr_tracker.cpp b/shadps4-arm64-main/src/core/libraries/vr_tracker/vr_tracker.cpp
+index 0e772a2..4469b35 100644
+--- a/shadps4-arm64-main/src/core/libraries/vr_tracker/vr_tracker.cpp
++++ b/shadps4-arm64-main/src/core/libraries/vr_tracker/vr_tracker.cpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cstddef>
+ #include <mutex>
+ #include <optional>
+ #include <vector>
+@@ -146,10 +147,76 @@ s32 PS4_SYSV_ABI sceVrTrackerQueryMemory(const OrbisVrTrackerQueryMemoryParam* p
+     return ORBIS_OK;
+ }
+ 
++/// The init parameters of titles built with SDK 3.x (The PlayRoom VR, CUSA04318, SDK 3.508): 0x90
++/// bytes, without the CPU mask before the calibration settings and with 0x18 reserved bytes at
++/// the end. Read off the title's own call: size 0x90, calibration at 0x20, onion/garlic/work at
++/// 0x40/0x50/0x60, GPU pipe and queue at 0x70/0x74.
++struct OrbisVrTrackerInitParamSdk3 {
++    u32 size;
++    OrbisVrTrackerProfile profile;
++    OrbisVrTrackerExecutionMode execution_mode;
++    s32 hmd_thread_priority;
++    s32 pad_thread_priority;
++    s32 move_thread_priority;
++    s32 gun_thread_priority;
++    s32 reserved;
++    OrbisVrTrackerCalibrationSettings calibration_settings;
++    void* direct_memory_onion;
++    u32 direct_memory_onion_size;
++    u32 direct_memory_onion_alignment;
++    void* direct_memory_garlic;
++    u32 direct_memory_garlic_size;
++    u32 direct_memory_garlic_alignment;
++    void* work_memory;
++    u32 work_memory_size;
++    u32 work_memory_alignment;
++    s32 gpu_pipe_id;
++    s32 gpu_queue_id;
++    u32 reserved_end[6];
++};
++static_assert(sizeof(OrbisVrTrackerInitParamSdk3) == 0x90);
++static_assert(offsetof(OrbisVrTrackerInitParamSdk3, calibration_settings) == 0x20);
++static_assert(offsetof(OrbisVrTrackerInitParamSdk3, direct_memory_onion) == 0x40);
++static_assert(offsetof(OrbisVrTrackerInitParamSdk3, gpu_pipe_id) == 0x70);
++
++/// SDK 3.x's GPU submit parameters are 0x60 bytes shorter (an older camera frame structure).
++static constexpr u32 GpuSubmitParamSizeSdk3 = 0x228;
++
+ s32 PS4_SYSV_ABI sceVrTrackerInit(const OrbisVrTrackerInitParam* param) {
+     if (g_library_initialized) {
+         return ORBIS_VR_TRACKER_ERROR_ALREADY_INITIALIZED;
+     }
++    if (param == nullptr) {
++        return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
++    }
++    OrbisVrTrackerInitParam converted{};
++    if (param->size == sizeof(OrbisVrTrackerInitParamSdk3)) {
++        const auto* old = reinterpret_cast<const OrbisVrTrackerInitParamSdk3*>(param);
++        converted.size = sizeof(OrbisVrTrackerInitParam);
++        converted.profile = old->profile;
++        converted.execution_mode = old->execution_mode;
++        converted.hmd_thread_priority = old->hmd_thread_priority;
++        converted.pad_thread_priority = old->pad_thread_priority;
++        converted.move_thread_priority = old->move_thread_priority;
++        converted.gun_thread_priority = old->gun_thread_priority;
++        converted.calibration_settings = old->calibration_settings;
++        converted.direct_memory_onion = old->direct_memory_onion;
++        converted.direct_memory_onion_size = old->direct_memory_onion_size;
++        converted.direct_memory_onion_alignment = old->direct_memory_onion_alignment;
++        converted.direct_memory_garlic = old->direct_memory_garlic;
++        converted.direct_memory_garlic_size = old->direct_memory_garlic_size;
++        converted.direct_memory_garlic_alignment = old->direct_memory_garlic_alignment;
++        converted.work_memory = old->work_memory;
++        converted.work_memory_size = old->work_memory_size;
++        converted.work_memory_alignment = old->work_memory_alignment;
++        converted.gpu_pipe_id = old->gpu_pipe_id;
++        converted.gpu_queue_id = old->gpu_queue_id;
++        LOG_INFO(Lib_VrTracker, "SDK 3.x init parameters (0x90 bytes) taken");
++        param = &converted;
++    }
++    if (param->size != sizeof(OrbisVrTrackerInitParam)) {
++        LOG_ERROR(Lib_VrTracker, "init parameters of unknown size {:#x}", param->size);
++    }
+ 
+     // Calculate correct onion size for parameter checks
+     u32 required_onion_size = ORBIS_VR_TRACKER_BASE_ONION_SIZE;
+@@ -454,7 +521,8 @@ s32 PS4_SYSV_ABI sceVrTrackerGpuSubmit(const OrbisVrTrackerGpuSubmitParam* param
+         // Impossible to submit valid data here since sceCameraGetFrameData returns an error.
+         return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
+     }
+-    if (param == nullptr || param->size != sizeof(OrbisVrTrackerGpuSubmitParam)) {
++    if (param == nullptr || (param->size != sizeof(OrbisVrTrackerGpuSubmitParam) &&
++                             param->size != GpuSubmitParamSizeSdk3)) {
+         return ORBIS_VR_TRACKER_ERROR_ARGUMENT_INVALID;
+     }
+ 

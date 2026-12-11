@@ -1,0 +1,661 @@
+diff --git a/shadps4-arm64-main/src/core/libraries/videoout/driver.cpp b/shadps4-arm64-main/src/core/libraries/videoout/driver.cpp
+index edef78b..3d9b2dc 100644
+--- a/shadps4-arm64-main/src/core/libraries/videoout/driver.cpp
++++ b/shadps4-arm64-main/src/core/libraries/videoout/driver.cpp
+@@ -19,6 +19,7 @@
+ #include "core/libraries/hmd/hmd.h"
+ #include "core/libraries/kernel/time.h"
+ #include "core/libraries/videoout/driver.h"
++#include "core/vr/vr_host_link.h"
+ #include "core/libraries/videoout/videoout_error.h"
+ #include "imgui/renderer/imgui_core.h"
+ #include "video_core/amdgpu/liverpool.h"
+@@ -412,8 +413,22 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
+     }
+ 
+     if (port == &social_port) {
+-        // Nothing displays the TV image while the headset is in use, so the flip only has to
+-        // complete from the guest's point of view.
++        // The TV image is not presented here: where the VR host wants it (to send to a TV), a
++        // scaled copy is handed to it; otherwise the flip only has to complete from the
++        // guest's point of view.
++        if (index >= 0 && Core::Vr::HostLink::Instance().SocialWanted()) {
++            const auto& buffer = port->buffer_slots[index];
++            if (buffer.group_index >= 0) {
++                const auto group = port->groups[buffer.group_index];
++                const VAddr address = buffer.address_left;
++                if (is_eop) {
++                    presenter->CaptureSocialScreen(group, address);
++                } else {
++                    liverpool->SendCommand(
++                        [group, address] { presenter->CaptureSocialScreen(group, address); });
++                }
++            }
++        }
+         FinishFlip(port, index, flip_arg, is_eop, lock_generation);
+         return true;
+     }
+diff --git a/shadps4-arm64-main/src/core/vr/vr_host_link.cpp b/shadps4-arm64-main/src/core/vr/vr_host_link.cpp
+index b5cca12..c0b8fe2 100644
+--- a/shadps4-arm64-main/src/core/vr/vr_host_link.cpp
++++ b/shadps4-arm64-main/src/core/vr/vr_host_link.cpp
+@@ -11,6 +11,7 @@
+ 
+ #ifndef _WIN32
+ #include <cerrno>
++#include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+@@ -45,6 +46,14 @@ bool HostLink::SendPadFeedback(const Protocol::PadFeedback&) {
+     return false;
+ }
+ 
++u8* HostLink::SocialTarget(u32, u32, u32, u32&) {
++    return nullptr;
++}
++
++bool HostLink::SendSocial(u32, u32, u32, u32) {
++    return false;
++}
++
+ void HostLink::ReadLoop() {}
+ 
+ #else
+@@ -119,6 +128,103 @@ bool HostLink::SendPadFeedback(const Protocol::PadFeedback& feedback) {
+            static_cast<ssize_t>(sizeof(feedback));
+ }
+ 
++static constexpr u32 SocialSlots = 3;
++
++u8* HostLink::SocialTarget(u32 width, u32 height, u32 format, u32& slot) {
++    if (!IsConnected() || width == 0 || height == 0) {
++        return nullptr;
++    }
++    std::scoped_lock lock{social_mutex};
++    const size_t picture = Protocol::SocialBytes(format, width, height);
++    if (width != social_width || height != social_height || format != social_format ||
++        social_memory == nullptr) {
++        if (social_memory != nullptr) {
++            ::munmap(social_memory, social_size);
++            social_memory = nullptr;
++        }
++        if (social_fd >= 0) {
++            ::close(social_fd);
++            social_fd = -1;
++        }
++        const size_t size = picture * SocialSlots;
++        const int memory_fd = ::memfd_create("shadps4-social", MFD_CLOEXEC);
++        if (memory_fd < 0 || ::ftruncate(memory_fd, static_cast<off_t>(size)) != 0) {
++            LOG_ERROR(Core_Vr, "Unable to make memory for the TV picture: {}",
++                      std::strerror(errno));
++            if (memory_fd >= 0) {
++                ::close(memory_fd);
++            }
++            return nullptr;
++        }
++        void* mapped = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, memory_fd, 0);
++        if (mapped == MAP_FAILED) {
++            ::close(memory_fd);
++            return nullptr;
++        }
++        social_fd = memory_fd;
++        social_memory = static_cast<u8*>(mapped);
++        social_size = size;
++        social_width = width;
++        social_height = height;
++        social_format = format;
++        social_memory_sent = false;
++        LOG_INFO(Core_Vr, "TV picture for the VR host: {}x{} {}", width, height,
++                 format == Protocol::SocialNv12 ? "NV12" : "RGBA");
++    }
++    slot = social_next_slot;
++    social_next_slot = (social_next_slot + 1) % SocialSlots;
++    return social_memory + size_t{slot} * picture;
++}
++
++bool HostLink::SendSocial(u32 slot, u32 width, u32 height, u32 format) {
++    if (!IsConnected()) {
++        return false;
++    }
++    Protocol::Social message;
++    message.slot = slot;
++    message.slots = SocialSlots;
++    message.width = width;
++    message.height = height;
++    message.format = format;
++    int memory_fd = -1;
++    {
++        std::scoped_lock lock{social_mutex};
++        if (width != social_width || height != social_height || format != social_format) {
++            return false;
++        }
++        message.frame_id = ++social_frame_id;
++        if (!social_memory_sent) {
++            message.has_memory = 1;
++            memory_fd = social_fd;
++        }
++    }
++    iovec io{.iov_base = &message, .iov_len = sizeof(message)};
++    msghdr header{};
++    header.msg_iov = &io;
++    header.msg_iovlen = 1;
++    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
++    if (memory_fd >= 0) {
++        header.msg_control = control;
++        header.msg_controllen = sizeof(control);
++        cmsghdr* cmsg = CMSG_FIRSTHDR(&header);
++        cmsg->cmsg_level = SOL_SOCKET;
++        cmsg->cmsg_type = SCM_RIGHTS;
++        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++        std::memcpy(CMSG_DATA(cmsg), &memory_fd, sizeof(int));
++    }
++    std::scoped_lock lock{send_mutex};
++    // A picture the host has no time for is dropped, the next one replaces it.
++    const int flags = MSG_NOSIGNAL | (memory_fd >= 0 ? 0 : MSG_DONTWAIT);
++    if (::sendmsg(fd, &header, flags) != static_cast<ssize_t>(sizeof(message))) {
++        return false;
++    }
++    if (memory_fd >= 0) {
++        std::scoped_lock social_lock{social_mutex};
++        social_memory_sent = true;
++    }
++    return true;
++}
++
+ void HostLink::ReadLoop() {
+     Common::SetCurrentThreadName("shadPS4:VrHostLink");
+     auto& runtime = Runtime::Instance();
+@@ -130,6 +236,7 @@ void HostLink::ReadLoop() {
+         Protocol::Optics optics;
+         Protocol::PadPose pad_pose;
+         Protocol::Refresh refresh;
++        Protocol::SocialWanted social_wanted;
+     };
+ 
+     while (true) {
+@@ -199,6 +306,21 @@ void HostLink::ReadLoop() {
+             runtime.UpdateHead(state);
+             break;
+         }
++        case Protocol::MessageType::SocialWanted: {
++            if (size >= static_cast<ssize_t>(sizeof(Protocol::SocialWanted))) {
++                const auto& wanted = message.social_wanted;
++                social_max_width = wanted.max_width != 0 ? wanted.max_width : 1280;
++                social_max_height = wanted.max_height != 0 ? wanted.max_height : 720;
++                social_max_rate = wanted.max_rate != 0 ? wanted.max_rate : 30;
++                if (social_wanted.exchange(wanted.wanted != 0) != (wanted.wanted != 0)) {
++                    LOG_INFO(Core_Vr, "The VR host {} the TV picture ({}x{} at most, {} a second)",
++                             wanted.wanted != 0 ? "wants" : "no longer wants",
++                             social_max_width.load(), social_max_height.load(),
++                             social_max_rate.load());
++                }
++            }
++            break;
++        }
+         case Protocol::MessageType::Refresh: {
+             if (size >= static_cast<ssize_t>(sizeof(Protocol::Refresh))) {
+                 runtime.NoteDisplayRefresh(message.refresh.rate, message.refresh.time);
+diff --git a/shadps4-arm64-main/src/core/vr/vr_host_link.h b/shadps4-arm64-main/src/core/vr/vr_host_link.h
+index 2eff78e..2637d04 100644
+--- a/shadps4-arm64-main/src/core/vr/vr_host_link.h
++++ b/shadps4-arm64-main/src/core/vr/vr_host_link.h
+@@ -42,6 +42,24 @@ public:
+     std::optional<HostBuffers> TakeBuffers(std::chrono::milliseconds timeout);
+ 
+     bool SendFrame(const Protocol::Frame& frame);
++
++    /// The TV picture: whether the host wants it, and the size and rate it wants at most.
++    bool SocialWanted() const {
++        return social_wanted.load(std::memory_order_relaxed) && IsConnected();
++    }
++    u32 SocialMaxWidth() const {
++        return social_max_width.load(std::memory_order_relaxed);
++    }
++    u32 SocialMaxHeight() const {
++        return social_max_height.load(std::memory_order_relaxed);
++    }
++    u32 SocialMaxRate() const {
++        return social_max_rate.load(std::memory_order_relaxed);
++    }
++    /// Where the next TV picture of `width` by `height` RGBA pixels goes, or null. Hand it over
++    /// with SendSocial once written.
++    u8* SocialTarget(u32 width, u32 height, u32 format, u32& slot);
++    bool SendSocial(u32 slot, u32 width, u32 height, u32 format);
+     bool SendPadFeedback(const Protocol::PadFeedback& feedback);
+ 
+ private:
+@@ -56,6 +74,21 @@ private:
+     std::mutex mutex;
+     std::condition_variable buffers_cv;
+     std::optional<HostBuffers> buffers;
++
++    std::atomic<bool> social_wanted{};
++    std::atomic<u32> social_max_width{1280};
++    std::atomic<u32> social_max_height{720};
++    std::atomic<u32> social_max_rate{30};
++    std::mutex social_mutex;
++    int social_fd{-1};
++    u8* social_memory{};
++    size_t social_size{};
++    u32 social_width{};
++    u32 social_height{};
++    u32 social_format{};
++    u32 social_next_slot{};
++    u32 social_frame_id{};
++    bool social_memory_sent{};
+ };
+ 
+ } // namespace Core::Vr
+diff --git a/shadps4-arm64-main/src/core/vr/vr_protocol.h b/shadps4-arm64-main/src/core/vr/vr_protocol.h
+index 6dca81b..a07ffb9 100644
+--- a/shadps4-arm64-main/src/core/vr/vr_protocol.h
++++ b/shadps4-arm64-main/src/core/vr/vr_protocol.h
+@@ -24,6 +24,8 @@ enum class MessageType : std::uint32_t {
+     PadPose = 5,
+     PadFeedback = 6,
+     Refresh = 7,
++    Social = 8,
++    SocialWanted = 9,
+ };
+ 
+ struct Header {
+@@ -143,4 +145,39 @@ struct PadFeedback {
+     std::uint8_t reserved[3]{};
+ };
+ 
++/// Emulator to host: the picture the title shows on the TV (the "social screen") is in slot
++/// `slot` of the shared memory, `slots` pictures one after the other: `height` rows of `width`
++/// RGBA pixels (red first, sRGB encoded) for SocialRgba, or NV12 for SocialNv12 (`height` rows
++/// of `width` luma bytes, then `height` / 2 rows of `width` bytes of interleaved Cb and Cr, BT.709,
++/// limited range: what PlayStation titles hand the TV). When `has_memory` is set the message carries the
++/// memory's file descriptor (a new one whenever the size changes); the host maps it read only.
++struct Social {
++    Header header{.type = MessageType::Social};
++    std::uint32_t slot{};
++    std::uint32_t slots{};
++    std::uint32_t width{};
++    std::uint32_t height{};
++    std::uint32_t frame_id{};
++    std::uint32_t has_memory{};
++    std::uint32_t format{};
++};
++
++inline constexpr std::uint32_t SocialRgba = 0;
++inline constexpr std::uint32_t SocialNv12 = 1;
++
++inline constexpr std::uint32_t SocialBytes(std::uint32_t format, std::uint32_t width,
++                                           std::uint32_t height) {
++    return format == SocialNv12 ? width * height * 3 / 2 : width * height * 4;
++}
++
++/// Host to emulator: whether anybody watches the TV picture (it is only captured then), and how
++/// big at most (0: the title's own size, capped at 1280 by 720).
++struct SocialWanted {
++    Header header{.type = MessageType::SocialWanted};
++    std::uint32_t wanted{};
++    std::uint32_t max_width{};
++    std::uint32_t max_height{};
++    std::uint32_t max_rate{};
++};
++
+ } // namespace Core::Vr::Protocol
+diff --git a/shadps4-arm64-main/src/main.cpp b/shadps4-arm64-main/src/main.cpp
+index a8340ec..dbb048a 100644
+--- a/shadps4-arm64-main/src/main.cpp
++++ b/shadps4-arm64-main/src/main.cpp
+@@ -492,6 +492,26 @@ int main(int argc, char* argv[]) {
+                 snapshot.right_y,      snapshot.left_trigger, snapshot.right_trigger,
+             };
+             auto* controller = (*controllers)[snapshot.slot];
++            if (snapshot.slot > 0 && snapshot.present >= 0) {
++                // Players 2 to 4 (the TV players of a VR title) come and go: as on a PS4,
++                // their users log in when their pads connect and out when they go.
++                using Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID;
++                const bool joined = controller->user_id != ORBIS_USER_SERVICE_USER_ID_INVALID;
++                if (snapshot.present == 1 && !joined) {
++                    if (auto* user = UserManagement.GetUserByPlayerIndex(snapshot.slot + 1)) {
++                        controller->user_id = user->user_id;
++                        controller->ConnectController(nullptr);
++                        UserManagement.LoginUser(user, snapshot.slot + 1);
++                        LOG_INFO(Input, "Player {} joins (user {})", snapshot.slot + 1,
++                                 user->user_id);
++                    }
++                } else if (snapshot.present == 0 && joined) {
++                    UserManagement.LogoutUser(UserManagement.GetUserByID(controller->user_id));
++                    controller->DisconnectController();
++                    controller->user_id = ORBIS_USER_SERVICE_USER_ID_INVALID;
++                    LOG_INFO(Input, "Player {} leaves", snapshot.slot + 1);
++                }
++            }
+             controller->ApplyRemoteState(
+                 static_cast<Libraries::Pad::OrbisPadButtonDataOffset>(snapshot.buttons), axes,
+                 snapshot.touch_down, snapshot.touch_x / 1920.0f, snapshot.touch_y / 1080.0f);
+diff --git a/shadps4-arm64-main/src/platform/bachata/controller_snapshot.cpp b/shadps4-arm64-main/src/platform/bachata/controller_snapshot.cpp
+index 22b1ef8..a0033b0 100644
+--- a/shadps4-arm64-main/src/platform/bachata/controller_snapshot.cpp
++++ b/shadps4-arm64-main/src/platform/bachata/controller_snapshot.cpp
+@@ -78,6 +78,15 @@ std::optional<ControllerSnapshot> ParseControllerSnapshot(std::string_view line)
+                 static_cast<float>(milli) / 1000.0f;
+             result.has_motion = true;
+             continue;
++        } else if (key == "present") {
++            // Optional: whether anybody plays as this player (slots 1-3).
++            int present = 0;
++            if (result.present >= 0 || !ParseNumber(value, present) || present < 0 ||
++                present > 1) {
++                return std::nullopt;
++            }
++            result.present = present;
++            continue;
+         } else {
+             int* target = nullptr;
+             int maximum = 255;
+diff --git a/shadps4-arm64-main/src/platform/bachata/controller_snapshot.h b/shadps4-arm64-main/src/platform/bachata/controller_snapshot.h
+index 04c041d..4f86608 100644
+--- a/shadps4-arm64-main/src/platform/bachata/controller_snapshot.h
++++ b/shadps4-arm64-main/src/platform/bachata/controller_snapshot.h
+@@ -26,6 +26,9 @@ struct ControllerSnapshot {
+     bool has_motion{};
+     float gyro[3]{};
+     float accel[3]{};
++    // Optional for slots 1-3: 1 when somebody plays as that player (the player's user logs in
++    // and the pad connects), 0 when nobody does any more; -1 when the line does not say.
++    int present = -1;
+ };
+ 
+ std::optional<ControllerSnapshot> ParseControllerSnapshot(std::string_view line);
+diff --git a/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.cpp b/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.cpp
+index 27d6f3e..a1079ad 100644
+--- a/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -11,6 +11,7 @@
+ #include "core/emulator_settings.h"
+ #include "core/libraries/system/systemservice.h"
+ #include "core/vr/spectator_view.h"
++#include "core/vr/vr_host_link.h"
+ #ifdef ENABLE_OPENXR_HOST
+ #include "core/vr/openxr_host.h"
+ #endif
+@@ -51,6 +52,19 @@
+ 
+ namespace Vulkan {
+ 
++struct Presenter::SocialCapture {
++    VkImage image{};
++    VmaAllocation allocation{};
++    u32 width{};
++    u32 height{};
++    vk::Format format{};
++    std::array<std::shared_ptr<VideoCore::Buffer>, 3> buffers;
++    std::array<std::shared_ptr<std::atomic<bool>>, 3> busy;
++    std::chrono::steady_clock::time_point last{};
++    u32 logged{};
++    u64 buffer_size{};
++};
++
+ bool CanBlitToSwapchain(const vk::PhysicalDevice physical_device, vk::Format format) {
+     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
+     return static_cast<bool>(props.optimalTilingFeatures & vk::FormatFeatureFlagBits::eBlitDst);
+@@ -802,10 +816,235 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
+     ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+ }
+ 
++void Presenter::CaptureSocialScreen(const Libraries::VideoOut::BufferAttributeGroup& attribute,
++                                    VAddr cpu_address) {
++    auto& link = Core::Vr::HostLink::Instance();
++    if (!link.SocialWanted() || cpu_address == 0) {
++        return;
++    }
++    if (!social_capture) {
++        social_capture = std::make_unique<SocialCapture>();
++        for (auto& flag : social_capture->busy) {
++            flag = std::make_shared<std::atomic<bool>>(false);
++        }
++    }
++    auto& capture = *social_capture;
++    const auto now = std::chrono::steady_clock::now();
++    const u32 rate = std::max(1u, link.SocialMaxRate());
++    // (A little early is on time: flips come at the title's own pace.)
++    if (now - capture.last < std::chrono::microseconds{900'000 / rate}) {
++        return;
++    }
++    u32 free_index = 3;
++    for (u32 i = 0; i < 3; ++i) {
++        if (!capture.busy[i]->load(std::memory_order_acquire)) {
++            free_index = i;
++            break;
++        }
++    }
++    if (free_index == 3) {
++        return; // The host is behind: this one is skipped.
++    }
++    capture.last = now;
++
++    const auto make_buffers = [&](u64 size) {
++        if (capture.buffer_size == size && capture.buffers[0]) {
++            return;
++        }
++        draw_scheduler.Finish();
++        for (u32 i = 0; i < 3; ++i) {
++            capture.buffers[i] = std::make_shared<VideoCore::Buffer>(
++                instance, draw_scheduler, VideoCore::MemoryUsage::Download, 0,
++                vk::BufferUsageFlagBits::eTransferDst, size);
++        }
++        capture.buffer_size = size;
++    };
++    const auto hand_over = [&](u32 index, u32 width, u32 height, u32 format) {
++        const auto cmdbuf = draw_scheduler.CommandBuffer();
++        auto buffer = capture.buffers[index];
++        const vk::BufferMemoryBarrier host_barrier = {
++            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++            .dstAccessMask = vk::AccessFlagBits::eHostRead,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .buffer = buffer->Handle(),
++            .offset = 0,
++            .size = VK_WHOLE_SIZE,
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
++                               vk::PipelineStageFlagBits::eHost, {}, {}, host_barrier, {});
++        auto busy = capture.busy[index];
++        busy->store(true, std::memory_order_release);
++        const bool log_it = capture.logged < 3;
++        capture.logged += log_it ? 1 : 0;
++        draw_scheduler.DeferOperation([buffer, busy, width, height, format, log_it] {
++            auto& host = Core::Vr::HostLink::Instance();
++            u32 slot = 0;
++            if (u8* out = host.SocialTarget(width, height, format, slot)) {
++                std::memcpy(out, buffer->mapped_data.data(),
++                            Core::Vr::Protocol::SocialBytes(format, width, height));
++                const bool sent = host.SendSocial(slot, width, height, format);
++                if (log_it) {
++                    LOG_INFO(Render_Vulkan,
++                             "TV picture {}x{} handed to the VR host (slot {}, {})", width,
++                             height, slot, sent ? "sent" : "dropped");
++                }
++            }
++            busy->store(false, std::memory_order_release);
++        });
++        SubmitInfo info{};
++        draw_scheduler.Flush(info);
++    };
++
++    const auto& attrib = attribute.attrib;
++    if (attrib.pixel_format == Libraries::VideoOut::PixelFormat::YCbCr420Bt709) {
++        // What VR titles hand the TV: NV12, already the size of a TV picture, written by the
++        // title's own compute pass into a plain buffer. Passed on as it is.
++        const u32 width = attrib.pitch_in_pixel != 0 ? attrib.pitch_in_pixel : attrib.width;
++        const u32 height = attrib.height & ~1u;
++        const u32 size = Core::Vr::Protocol::SocialBytes(Core::Vr::Protocol::SocialNv12, width,
++                                                         height);
++        if (width == 0 || height == 0) {
++            return;
++        }
++        make_buffers(size);
++        auto [buffer, offset] =
++            rasterizer->GetBufferCache().ObtainBuffer(cpu_address, size, false);
++        draw_scheduler.EndRendering();
++        const vk::BufferCopy copy = {.srcOffset = offset, .dstOffset = 0, .size = size};
++        const vk::BufferMemoryBarrier source_barrier = {
++            .srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite,
++            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .buffer = buffer->Handle(),
++            .offset = offset,
++            .size = size,
++        };
++        const auto cmdbuf = draw_scheduler.CommandBuffer();
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++                               vk::PipelineStageFlagBits::eTransfer, {}, {}, source_barrier, {});
++        cmdbuf.copyBuffer(buffer->Handle(), capture.buffers[free_index]->Handle(), copy);
++        if (capture.logged == 0) {
++            LOG_INFO(Render_Vulkan, "TV picture: NV12 {}x{} at {:#x}", width, height,
++                     cpu_address);
++        }
++        hand_over(free_index, width, height, Core::Vr::Protocol::SocialNv12);
++        return;
++    }
++
++    auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
++    const auto image_id = texture_cache.FindImage(desc);
++    texture_cache.UpdateImage(image_id);
++    auto& image = texture_cache.GetImage(image_id);
++    const u32 source_width = image.info.size.width;
++    const u32 source_height = image.info.size.height;
++    if (source_width == 0 || source_height == 0) {
++        return;
++    }
++
++    // As big as the title draws it, within what the host asks for, the same shape.
++    const u32 max_width = std::max(64u, link.SocialMaxWidth());
++    const u32 max_height = std::max(64u, link.SocialMaxHeight());
++    const double scale = std::min({1.0, double(max_width) / source_width,
++                                   double(max_height) / source_height});
++    const u32 width = std::max(16u, static_cast<u32>(source_width * scale) & ~15u);
++    const u32 height = std::max(16u, static_cast<u32>(source_height * scale) & ~1u);
++    const bool srgb = vk::to_string(image.info.pixel_format).ends_with("Srgb");
++    const vk::Format format = srgb ? vk::Format::eR8G8B8A8Srgb : vk::Format::eR8G8B8A8Unorm;
++
++    if (capture.image == VkImage{} || capture.width != width || capture.height != height ||
++        capture.format != format) {
++        draw_scheduler.Finish();
++        if (capture.image != VkImage{}) {
++            vmaDestroyImage(instance.GetAllocator(), capture.image, capture.allocation);
++            capture.image = {};
++        }
++        const vk::ImageCreateInfo image_ci = {
++            .imageType = vk::ImageType::e2D,
++            .format = format,
++            .extent = {width, height, 1},
++            .mipLevels = 1,
++            .arrayLayers = 1,
++            .samples = vk::SampleCountFlagBits::e1,
++            .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eTransferSrc,
++        };
++        const VmaAllocationCreateInfo alloc_info = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
++        const VkImageCreateInfo image_ci_raw = static_cast<VkImageCreateInfo>(image_ci);
++        if (vmaCreateImage(instance.GetAllocator(), &image_ci_raw, &alloc_info, &capture.image,
++                           &capture.allocation, nullptr) != VK_SUCCESS) {
++            LOG_ERROR(Render_Vulkan, "Could not make an image for the TV picture");
++            capture.image = {};
++            return;
++        }
++        capture.width = width;
++        capture.height = height;
++        capture.format = format;
++        LOG_INFO(Render_Vulkan, "TV picture: {}x{} {} -> {}x{}", source_width, source_height,
++                 vk::to_string(image.info.pixel_format), width, height);
++    }
++
++    draw_scheduler.EndRendering();
++    const auto cmdbuf = draw_scheduler.CommandBuffer();
++    const vk::Image target{capture.image};
++    const vk::ImageSubresourceRange range = {
++        .aspectMask = vk::ImageAspectFlagBits::eColor,
++        .levelCount = 1,
++        .layerCount = 1,
++    };
++    const auto barrier = [&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags src,
++                             vk::AccessFlags dst) {
++        const vk::ImageMemoryBarrier image_barrier = {
++            .srcAccessMask = src,
++            .dstAccessMask = dst,
++            .oldLayout = from,
++            .newLayout = to,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = target,
++            .subresourceRange = range,
++        };
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
++                               vk::PipelineStageFlagBits::eAllCommands, {}, {}, {},
++                               image_barrier);
++    };
++    image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
++                  cmdbuf);
++    barrier(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal,
++            vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eTransferWrite);
++    const vk::ImageBlit blit = {
++        .srcSubresource = MakeImageSubresourceLayers(),
++        .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
++                                 vk::Offset3D{static_cast<s32>(source_width),
++                                              static_cast<s32>(source_height), 1}},
++        .dstSubresource = MakeImageSubresourceLayers(),
++        .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
++                                 vk::Offset3D{static_cast<s32>(width), static_cast<s32>(height),
++                                              1}},
++    };
++    cmdbuf.blitImage(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, target,
++                     vk::ImageLayout::eTransferDstOptimal, blit,
++                     width == source_width ? vk::Filter::eNearest : vk::Filter::eLinear);
++    barrier(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eTransferSrcOptimal,
++            vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eTransferRead);
++    make_buffers(u64{width} * height * 4);
++    const vk::BufferImageCopy copy = {
++        .imageSubresource = MakeImageSubresourceLayers(),
++        .imageExtent = {width, height, 1},
++    };
++    cmdbuf.copyImageToBuffer(target, vk::ImageLayout::eTransferSrcOptimal,
++                             capture.buffers[free_index]->Handle(), copy);
++    hand_over(free_index, width, height, Core::Vr::Protocol::SocialRgba);
++}
++
+ Presenter::~Presenter() {
+     ImGui::Layer::RemoveLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+ 
+     draw_scheduler.Finish();
++    if (social_capture && social_capture->image != VkImage{}) {
++        vmaDestroyImage(instance.GetAllocator(), social_capture->image,
++                        social_capture->allocation);
++    }
+     present_scheduler.Finish();
+     flip_scheduler.Finish();
+     Check(draw_scheduler.CommandBuffer().reset());
+diff --git a/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.h b/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.h
+index 2be4125..21cae09 100644
+--- a/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.h
++++ b/shadps4-arm64-main/src/video_core/renderer_vulkan/vk_presenter.h
+@@ -114,6 +114,11 @@ public:
+     Frame* PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& attribute,
+                         VAddr cpu_address);
+ 
++    /// The title flipped its TV picture (the social screen of a VR title): where the VR host
++    /// wants it, a copy scaled to the size it asks for is handed to it once the GPU is done.
++    void CaptureSocialScreen(const Libraries::VideoOut::BufferAttributeGroup& attribute,
++                             VAddr cpu_address);
++
+     /// Composes the two eye images of a headset frame side by side into a presentation frame
+     /// and stamps it with `frame_id` so the host can match it to a head pose.
+     HmdFrames PrepareHmdFrame(std::span<const AmdGpu::Image, 2> eye_textures,
+@@ -166,6 +171,9 @@ private:
+     Swapchain swapchain;
+     std::unique_ptr<Rasterizer> rasterizer;
+     std::unique_ptr<VrExporter> vr_exporter;
++    /// The TV picture, scaled, and buffers it is read back through (see CaptureSocialScreen).
++    struct SocialCapture;
++    std::unique_ptr<SocialCapture> social_capture;
+     VideoCore::TextureCache& texture_cache;
+     vk::UniqueCommandPool command_pool;
+     std::vector<Frame> present_frames;

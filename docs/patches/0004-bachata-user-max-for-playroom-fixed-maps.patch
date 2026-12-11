@@ -1,0 +1,16 @@
+diff --git a/shadps4-arm64-main/src/core/address_space.cpp b/shadps4-arm64-main/src/core/address_space.cpp
+index ad64271..d9e9688 100644
+--- a/shadps4-arm64-main/src/core/address_space.cpp
++++ b/shadps4-arm64-main/src/core/address_space.cpp
+@@ -48,7 +48,10 @@ constexpr VAddr USER_MIN = 0x1000000000ULL;
+ #if defined(ENABLE_BACHATA_RUNTIME)
+ // Android devices commonly expose a 39-bit userspace. Keep the managed guest range below
+ // native mappings near the top of that space; compact titles use addresses inside this range.
+-constexpr VAddr USER_MAX = 0x3FFFFFFFFFULL;
++// The PlayRoom VR maps its .txa texture archives at fixed addresses 0x4200000000-0x4AFFFFFFFF,
++// so reserve up to 0x5FFFFFFFFF and leave 0x6000000000-0x7FFFFFFFFF (128 GiB) for host mappings.
++// Ranges the host already occupies are skipped below.
++constexpr VAddr USER_MAX = 0x5FFFFFFFFFULL;
+ #elif defined(__linux__)
+ // Linux maps the shadPS4 executable around here, so limit the user maximum
+ constexpr VAddr USER_MAX = 0x54FFFFFFFFFFULL;

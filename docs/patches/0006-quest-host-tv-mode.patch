@@ -1,0 +1,4028 @@
+diff --git a/quest-host/AndroidManifest.xml b/quest-host/AndroidManifest.xml
+index 8dcf544..6321dfc 100644
+--- a/quest-host/AndroidManifest.xml
++++ b/quest-host/AndroidManifest.xml
+@@ -36,6 +36,13 @@
+ 
+     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
+     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
++    <!--
++      TV mode: the game's TV picture goes to the PlayRoom VR TV app and to browsers on the same
++      Wi-Fi, and their gamepads come back (nothing leaves the local network).
++    -->
++    <uses-permission android:name="android.permission.INTERNET" />
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+     <!-- Lets the app see a paired DualSense's rumble motors. -->
+     <uses-permission android:name="android.permission.VIBRATE" />
+     <!--
+diff --git a/quest-host/cpp/core_process.cpp b/quest-host/cpp/core_process.cpp
+index 363010d..dc7beb4 100644
+--- a/quest-host/cpp/core_process.cpp
++++ b/quest-host/cpp/core_process.cpp
+@@ -16,6 +16,7 @@
+ #include <fcntl.h>
+ #include <poll.h>
+ #include <signal.h>
++#include <sys/mman.h>
+ #include <sys/resource.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -543,6 +544,8 @@ void ServeMicrophone(int fd, uint32_t sample_rate, const MicrophoneSettings& set
+ }
+ 
+ /// One audio port of the guest: a framed stream of "prepare" and "PCM" requests.
++CoreProcess::AudioTap audio_tap;
++
+ void ServeAudio(int fd, MicrophoneSettings microphone) {
+     static constexpr uint8_t RequestPrepare = 4;
+     static constexpr uint8_t RequestWrite = 5;
+@@ -554,6 +557,7 @@ void ServeAudio(int fd, MicrophoneSettings microphone) {
+ 
+     AudioOutput output;
+     std::vector<uint8_t> payload;
++    uint32_t rate = 48000;
+     while (true) {
+         uint8_t header[5];
+         if (!ReadFully(fd, header, sizeof(header))) {
+@@ -574,8 +578,12 @@ void ServeAudio(int fd, MicrophoneSettings microphone) {
+             uint32_t sample_rate = 0;
+             std::memcpy(&sample_rate, payload.data() + 2, sizeof(sample_rate));
+             output.Open(sample_rate);
++            rate = sample_rate;
+         } else if (header[0] == RequestWrite) {
+             output.Play(payload.data(), static_cast<int32_t>(size / 4));
++            if (audio_tap && size >= 4) {
++                audio_tap(fd, reinterpret_cast<const int16_t*>(payload.data()), size / 4, rate);
++            }
+         } else if (header[0] == RequestCapture && size >= 10) {
+             // The connection is for the other direction from here on.
+             uint32_t sample_rate = 0;
+@@ -587,11 +595,18 @@ void ServeAudio(int fd, MicrophoneSettings microphone) {
+             break;
+         }
+     }
++    if (audio_tap) {
++        audio_tap(fd, nullptr, 0, rate);
++    }
+     ::close(fd);
+ }
+ 
+ } // namespace
+ 
++void CoreProcess::SetAudioTap(AudioTap tap) {
++    audio_tap = std::move(tap);
++}
++
+ CoreProcess::~CoreProcess() {
+     Stop();
+ }
+@@ -928,9 +943,109 @@ void CoreProcess::SetMicrophone(bool enabled, float gain, bool test_signal) {
+     microphone.test_signal = test_signal;
+ }
+ 
+-void CoreProcess::SetPad(const PadState& new_pad) {
++void CoreProcess::SetSlotPad(int slot, const PadState& new_pad, bool present) {
++    if (slot < 0 || slot >= static_cast<int>(pads.size())) {
++        return;
++    }
+     std::scoped_lock lock{mutex};
+-    pad = new_pad;
++    pads[slot] = present ? new_pad : PadState{};
++    // The headset player stays in the game: with nobody as player 1, the pad rests.
++    pads_present[slot] = slot == 0 || present;
++}
++
++void CoreProcess::SetSocialSink(SocialSink sink) {
++    std::scoped_lock lock{social_mutex};
++    social_sink = std::move(sink);
++}
++
++void CoreProcess::SetSocialWanted(bool wanted, uint32_t max_width, uint32_t max_height,
++                                  uint32_t max_rate) {
++    {
++        std::scoped_lock lock{social_mutex};
++        if (social_wanted == wanted && social_max_width == max_width &&
++            social_max_height == max_height && social_max_rate == max_rate) {
++            return;
++        }
++        social_wanted = wanted;
++        social_max_width = max_width;
++        social_max_height = max_height;
++        social_max_rate = max_rate;
++    }
++    LOGI("TV picture %s", wanted ? "wanted" : "no longer wanted");
++    SendSocialWanted();
++}
++
++void CoreProcess::SendSocialWanted() {
++    const int fd = vr_fd;
++    if (fd < 0) {
++        return;
++    }
++    Protocol::SocialWanted message;
++    {
++        std::scoped_lock lock{social_mutex};
++        message.wanted = social_wanted ? 1 : 0;
++        message.max_width = social_max_width;
++        message.max_height = social_max_height;
++        message.max_rate = social_max_rate;
++    }
++    ::send(fd, &message, sizeof(message), MSG_NOSIGNAL | MSG_DONTWAIT);
++}
++
++void CoreProcess::ReceiveSocial(const Protocol::Social& social, int memory_fd) {
++    if (memory_fd >= 0) {
++        if (social_memory != nullptr) {
++            ::munmap(const_cast<uint8_t*>(social_memory), social_size);
++            social_memory = nullptr;
++        }
++        const size_t size =
++            size_t{Protocol::SocialBytes(social.format, social.width, social.height)} *
++            social.slots;
++        void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, memory_fd, 0);
++        ::close(memory_fd);
++        if (mapped == MAP_FAILED) {
++            LOGE("unable to map the TV picture: %s", std::strerror(errno));
++            return;
++        }
++        social_memory = static_cast<const uint8_t*>(mapped);
++        social_size = size;
++        LOGI("TV picture from the emulator: %ux%u %s", social.width, social.height,
++             social.format == Protocol::SocialNv12 ? "NV12" : "RGBA");
++    }
++    const size_t picture = Protocol::SocialBytes(social.format, social.width, social.height);
++    if (social_memory == nullptr || social.slot >= social.slots ||
++        size_t{social.slot + 1} * picture > social_size || (social.width | social.height) & 1) {
++        return;
++    }
++    const uint8_t* pixels = social_memory + size_t{social.slot} * picture;
++    if (social.format == Protocol::SocialRgba) {
++        // BT.709, limited range, like the NV12 pictures PlayStation titles make themselves.
++        const uint32_t width = social.width, height = social.height;
++        social_nv12.resize(size_t{width} * height * 3 / 2);
++        uint8_t* luma = social_nv12.data();
++        uint8_t* chroma = luma + size_t{width} * height;
++        for (uint32_t y = 0; y < height; ++y) {
++            const uint8_t* row = pixels + size_t{y} * width * 4;
++            for (uint32_t x = 0; x < width; ++x) {
++                const int r = row[x * 4], g = row[x * 4 + 1], b = row[x * 4 + 2];
++                luma[size_t{y} * width + x] =
++                    static_cast<uint8_t>(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8));
++            }
++        }
++        for (uint32_t y = 0; y < height; y += 2) {
++            const uint8_t* row = pixels + size_t{y} * width * 4;
++            uint8_t* out = chroma + size_t{y / 2} * width;
++            for (uint32_t x = 0; x < width; x += 2) {
++                const int r = row[x * 4], g = row[x * 4 + 1], b = row[x * 4 + 2];
++                out[x] = static_cast<uint8_t>(128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8));
++                out[x + 1] = static_cast<uint8_t>(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8));
++            }
++        }
++        pixels = social_nv12.data();
++    }
++    std::scoped_lock lock{social_mutex};
++    if (social_sink && social_wanted) {
++        social_sink(pixels, social.width, social.height);
++    }
+ }
+ 
+ void CoreProcess::ControlLoop() {
+@@ -942,10 +1057,12 @@ void CoreProcess::ControlLoop() {
+     LOGI("core connected to the control socket");
+ 
+     std::string line;
+-    PadState last_sent;
+-    bool sent_once = false;
+-    uint64_t sequence = 0;
+-    auto last_send = std::chrono::steady_clock::now();
++    std::array<PadState, 4> last_sent{};
++    std::array<bool, 4> sent_once{};
++    std::array<bool, 4> last_present{};
++    std::array<uint64_t, 4> sequence{};
++    std::array<std::chrono::steady_clock::time_point, 4> last_send{};
++    bool failed = false;
+ 
+     while (!quit) {
+         pollfd poll_fd{.fd = fd, .events = POLLIN, .revents = 0};
+@@ -979,49 +1096,70 @@ void CoreProcess::ControlLoop() {
+             }
+         }
+ 
+-        PadState current;
++        std::array<PadState, 4> current;
++        std::array<bool, 4> present;
+         {
+             std::scoped_lock lock{mutex};
+-            current = pad;
++            current = pads;
++            present = pads_present;
+         }
+         const auto now = std::chrono::steady_clock::now();
+-        const bool changed = !sent_once || !(current == last_sent);
+-        // Motion samples are a stream; everything else only needs sending when it changes, plus
+-        // a slow heartbeat.
+-        const auto interval = current.has_motion ? std::chrono::milliseconds{4}
+-                                                 : std::chrono::milliseconds{100};
+-        if (!changed && now - last_send < interval) {
+-            continue;
++        for (int slot = 0; slot < 4 && !failed; ++slot) {
++            // Players 2 to 4 are only spoken of once somebody plays as them.
++            if (slot > 0 && !present[slot] && !last_present[slot]) {
++                continue;
++            }
++            const bool changed = !sent_once[slot] || !(current[slot] == last_sent[slot]) ||
++                                 present[slot] != last_present[slot];
++            // Motion samples are a stream; everything else only needs sending when it changes,
++            // plus a slow heartbeat.
++            const auto interval = current[slot].has_motion ? std::chrono::milliseconds{4}
++                                                           : std::chrono::milliseconds{100};
++            if (!changed && now - last_send[slot] < interval) {
++                continue;
++            }
++            const PadState& pad = current[slot];
++            char text[512];
++            int length = std::snprintf(
++                text, sizeof(text),
++                "BACHATA/1 INPUT slot=%d seq=%" PRIu64
++                " buttons=0x%x lx=%u ly=%u rx=%u ry=%u l2=%u r2=%u touch=%d tx=%u ty=%u",
++                slot, ++sequence[slot], pad.buttons, pad.left_x, pad.left_y, pad.right_x,
++                pad.right_y, pad.left_trigger, pad.right_trigger, pad.touch_down ? 1 : 0,
++                pad.touch_x, pad.touch_y);
++            if (pad.has_motion) {
++                const auto milli = [](float value) {
++                    const float scaled = value * 1000.0f;
++                    return static_cast<int>(scaled < -999999.0f  ? -999999.0f
++                                            : scaled > 999999.0f ? 999999.0f
++                                                                 : scaled);
++                };
++                length += std::snprintf(text + length, sizeof(text) - length,
++                                        " gx=%d gy=%d gz=%d ax=%d ay=%d az=%d",
++                                        milli(pad.gyro[0]), milli(pad.gyro[1]), milli(pad.gyro[2]),
++                                        milli(pad.accel[0]), milli(pad.accel[1]),
++                                        milli(pad.accel[2]));
++            }
++            if (slot > 0) {
++                length += std::snprintf(text + length, sizeof(text) - length, " present=%d",
++                                        present[slot] ? 1 : 0);
++            }
++            text[length++] = '\n';
++            if (::send(fd, text, static_cast<size_t>(length), MSG_NOSIGNAL) < 0) {
++                failed = true;
++                break;
++            }
++            if (slot > 0 && present[slot] != last_present[slot]) {
++                LOGI("player %d %s the game", slot + 1, present[slot] ? "joins" : "leaves");
++            }
++            last_sent[slot] = pad;
++            last_present[slot] = present[slot];
++            sent_once[slot] = true;
++            last_send[slot] = now;
+         }
+-
+-        char text[512];
+-        int length = std::snprintf(
+-            text, sizeof(text),
+-            "BACHATA/1 INPUT slot=0 seq=%" PRIu64
+-            " buttons=0x%x lx=%u ly=%u rx=%u ry=%u l2=%u r2=%u touch=%d tx=%u ty=%u",
+-            ++sequence, current.buttons, current.left_x, current.left_y, current.right_x,
+-            current.right_y, current.left_trigger, current.right_trigger,
+-            current.touch_down ? 1 : 0, current.touch_x, current.touch_y);
+-        if (current.has_motion) {
+-            const auto milli = [](float value) {
+-                const float scaled = value * 1000.0f;
+-                return static_cast<int>(scaled < -999999.0f ? -999999.0f
+-                                                             : scaled > 999999.0f ? 999999.0f
+-                                                                                  : scaled);
+-            };
+-            length += std::snprintf(text + length, sizeof(text) - length,
+-                                    " gx=%d gy=%d gz=%d ax=%d ay=%d az=%d",
+-                                    milli(current.gyro[0]), milli(current.gyro[1]),
+-                                    milli(current.gyro[2]), milli(current.accel[0]),
+-                                    milli(current.accel[1]), milli(current.accel[2]));
+-        }
+-        text[length++] = '\n';
+-        if (::send(fd, text, static_cast<size_t>(length), MSG_NOSIGNAL) < 0) {
++        if (failed) {
+             break;
+         }
+-        last_sent = current;
+-        sent_once = true;
+-        last_send = now;
+     }
+ 
+     control_fd = -1;
+@@ -1137,6 +1275,7 @@ void CoreProcess::VrLoop() {
+         vr_fd = fd;
+         SendBuffersLocked();
+     }
++    SendSocialWanted();
+ 
+     while (!quit) {
+         pollfd poll_fd{.fd = fd, .events = POLLIN, .revents = 0};
+@@ -1151,11 +1290,40 @@ void CoreProcess::VrLoop() {
+             Protocol::Header header;
+             Protocol::Frame frame;
+             Protocol::PadFeedback feedback;
++            Protocol::Social social;
+         } received{};
+-        const ssize_t size = ::recv(fd, &received, sizeof(received), 0);
++        // The TV picture's memory comes along with a message, as a file descriptor.
++        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
++        iovec io{.iov_base = &received, .iov_len = sizeof(received)};
++        msghdr header{};
++        header.msg_iov = &io;
++        header.msg_iovlen = 1;
++        header.msg_control = control;
++        header.msg_controllen = sizeof(control);
++        const ssize_t size = ::recvmsg(fd, &header, MSG_CMSG_CLOEXEC);
+         if (size == 0 || (size < 0 && errno != EINTR)) {
+             break;
+         }
++        int memory_fd = -1;
++        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&header); cmsg != nullptr;
++             cmsg = CMSG_NXTHDR(&header, cmsg)) {
++            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
++                cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
++                std::memcpy(&memory_fd, CMSG_DATA(cmsg), sizeof(int));
++            }
++        }
++        if (size > 0 && received.header.magic == Protocol::Magic &&
++            received.header.type == Protocol::MessageType::Social &&
++            size == static_cast<ssize_t>(sizeof(Protocol::Social))) {
++            ReceiveSocial(received.social, received.social.has_memory ? memory_fd : -1);
++            if (!received.social.has_memory && memory_fd >= 0) {
++                ::close(memory_fd);
++            }
++            continue;
++        }
++        if (memory_fd >= 0) {
++            ::close(memory_fd);
++        }
+         if (size < static_cast<ssize_t>(sizeof(Protocol::Header)) ||
+             received.header.magic != Protocol::Magic) {
+             continue;
+@@ -1175,4 +1343,8 @@ void CoreProcess::VrLoop() {
+ 
+     vr_fd = -1;
+     ::close(fd);
++    if (social_memory != nullptr) {
++        ::munmap(const_cast<uint8_t*>(social_memory), social_size);
++        social_memory = nullptr;
++    }
+ }
+diff --git a/quest-host/cpp/core_process.h b/quest-host/cpp/core_process.h
+index deb405f..00fe82c 100644
+--- a/quest-host/cpp/core_process.h
++++ b/quest-host/cpp/core_process.h
+@@ -4,6 +4,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
++#include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -62,7 +63,27 @@ public:
+         return presented_frames.load();
+     }
+ 
+-    void SetPad(const PadState& pad);
++    /// What the headset player's controller does (the first player's, slot 0).
++    void SetPad(const PadState& pad) {
++        SetSlotPad(0, pad, true);
++    }
++    /// What player `slot` (0-3) presses, and whether anybody plays as that player: players 2
++    /// to 4 join the game (log in, as on a PS4) when they are first present and leave when no
++    /// longer.
++    void SetSlotPad(int slot, const PadState& pad, bool present);
++
++    /// The TV picture (the title's social screen), NV12, whenever the emulator has a new one
++    /// and somebody wants it (SetSocialWanted). Called on the VR socket's thread.
++    using SocialSink = std::function<void(const uint8_t* nv12, uint32_t width, uint32_t height)>;
++    void SetSocialSink(SocialSink sink);
++    /// Called with what each of the game's audio ports plays (16-bit stereo; `port` tells them
++    /// apart; 0 frames: the port closed). To be set once, before the core starts.
++    using AudioTap = std::function<void(int port, const int16_t* samples, size_t frames,
++                                        uint32_t rate)>;
++    static void SetAudioTap(AudioTap tap);
++    /// Whether the emulator is to capture the TV picture, and how large at most.
++    void SetSocialWanted(bool wanted, uint32_t max_width = 1280, uint32_t max_height = 720,
++                         uint32_t max_rate = 30);
+ 
+     /// Freezes the emulator while nobody is looking (headset taken off), or lets it go on.
+     void SetPaused(bool paused);
+@@ -110,6 +131,8 @@ private:
+     void VrLoop();
+     void WaitLoop();
+     void SendBuffersLocked();
++    void SendSocialWanted();
++    void ReceiveSocial(const Core::Vr::Protocol::Social& social, int memory_fd);
+     void Fail(const std::string& message);
+ 
+     std::atomic<State> state{State::Idle};
+@@ -136,7 +159,17 @@ private:
+ 
+     std::mutex mutex;
+     std::string message;
+-    PadState pad;
++    std::array<PadState, 4> pads{};
++    std::array<bool, 4> pads_present{true, false, false, false};
++
++    std::mutex social_mutex;
++    SocialSink social_sink;
++    std::atomic<bool> social_wanted{};
++    uint32_t social_max_width{1280}, social_max_height{720}, social_max_rate{30};
++    // The emulator's memory with the TV pictures, mapped read only (VR thread only).
++    const uint8_t* social_memory{};
++    size_t social_size{};
++    std::vector<uint8_t> social_nv12; ///< RGBA pictures, converted
+     std::optional<Core::Vr::Protocol::Frame> frame;
+     std::vector<int> buffer_fds;
+     Core::Vr::Protocol::Buffers buffers{};
+diff --git a/quest-host/cpp/main.cpp b/quest-host/cpp/main.cpp
+index 1e67933..aef5697 100644
+--- a/quest-host/cpp/main.cpp
++++ b/quest-host/cpp/main.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+@@ -19,6 +20,7 @@
+ #include "core_process.h"
+ #include "log.h"
+ #include "pad_router.h"
++#include "tv_server.h"
+ #include "xr_host.h"
+ 
+ namespace {
+@@ -35,8 +37,27 @@ struct App {
+     /// What the game is played with: a gamepad the activity hears of, the headset's own
+     /// controllers the session reads, or both.
+     PadRouter pads;
++    /// TV mode: the game's TV picture for phones, TVs and browsers on the Wi-Fi, and their
++    /// gamepads (and the headset's other ones) as the players in front of the TV.
++    TvServer tv;
++    /// What the headset player's controller is called in TV mode's list of players.
++    std::mutex vr_name_mutex;
++    std::string vr_name{"VR player"};
++    /// The headset's own controllers as a TV player's gamepad, while the headset player
++    /// plays with a gamepad: what they press is laid out as on the headset player's.
++    PadRouter tv_touch;
++    std::atomic<int> vr_controls{2};
++    std::atomic<bool> touch_seen{};
+ };
+ 
++uint8_t StickByte(float value) {
++    return static_cast<uint8_t>(std::clamp(std::lround((value + 1.0f) * 127.5f), 0L, 255L));
++}
++
++uint8_t TriggerByte(float value) {
++    return static_cast<uint8_t>(std::clamp(std::lround(value * 255.0f), 0L, 255L));
++}
++
+ std::unique_ptr<App> g_app;
+ 
+ std::string ToString(JNIEnv* env, jstring text) {
+@@ -78,10 +99,53 @@ JNIEXPORT void JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeStartXr(
+     g_app->pads.SetStickTouchpad(stick_touchpad == JNI_TRUE);
+     g_app->pads.SetPadHand(pad_hand);
+     g_app->pads.SetNotice([](const char* text) { LOGI("%s", text); });
++    // The headset player's controller is player 1 unless somebody puts it elsewhere in the
++    // TV mode's list of players: what each player presses goes to the game from there.
++    g_app->tv.SetPadSink([app = g_app.get()](int player, const PadState& pad, bool present) {
++        app->core.SetSlotPad(player, pad, present);
++    });
+     g_app->pads.SetSink([app = g_app.get()](const PadRouter::Output& output) {
+-        app->core.SetPad(output.pad);
++        std::string name;
++        {
++            std::scoped_lock lock{app->vr_name_mutex};
++            name = app->vr_name;
++        }
++        app->tv.SetLocalController("headset", name, output.pad, "Quest (VR player)");
+         app->core.SetBlowing(output.blowing);
+     });
++    g_app->tv_touch.SetStickTouchpad(stick_touchpad == JNI_TRUE);
++    g_app->tv_touch.SetPadHand(pad_hand);
++    g_app->tv_touch.SetControls(1, PadRouter::Now());
++    g_app->tv_touch.SetSink([app = g_app.get()](const PadRouter::Output& output) {
++        // (Only once the headset player is known to play with a gamepad, and the headset's
++        // controllers have been in somebody's hands: then they are free to be picked.)
++        if (app->vr_controls.load() == 0 && app->touch_seen.load()) {
++            app->tv.SetLocalController("quest:touch", "Quest Touch controllers", output.pad,
++                                       "Quest");
++        }
++    });
++    g_app->pads.SetTouchTap([app = g_app.get()](const TouchState& touch, double now) {
++        if (touch.present && !app->touch_seen.exchange(true) && app->vr_controls.load() == 0) {
++            // (Listed as soon as they are in somebody's hands, before anything is pressed.)
++            app->tv.SetLocalController("quest:touch", "Quest Touch controllers", PadState{},
++                                       "Quest");
++        }
++        app->tv_touch.SetTouch(touch, now);
++    });
++    CoreProcess::SetAudioTap([app = g_app.get()](int port, const int16_t* samples,
++                                                 size_t frames, uint32_t rate) {
++        if (frames == 0) {
++            app->tv.EndAudio(port);
++        } else {
++            app->tv.SubmitAudio(port, samples, frames, rate);
++        }
++    });
++    g_app->tv.SetViewersChanged(
++        [app = g_app.get()](size_t viewers) { app->core.SetSocialWanted(viewers > 0); });
++    g_app->core.SetSocialSink([app = g_app.get()](const uint8_t* nv12, uint32_t width,
++                                                  uint32_t height) {
++        app->tv.SubmitPicture(nv12, width, height);
++    });
+ 
+     XrHostOptions options;
+     options.refresh_rate = refresh_rate;
+@@ -154,6 +218,7 @@ JNIEXPORT void JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeStop(JNI
+         return;
+     }
+     g_app->quit = true;
++    g_app->tv.Stop();
+     g_app->core.Stop();
+     if (g_app->xr_thread.joinable()) {
+         g_app->xr_thread.join();
+@@ -295,6 +360,7 @@ JNIEXPORT void JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeSetPlayi
+     JNIEnv*, jobject, jboolean playing) {
+     if (g_app) {
+         g_app->pads.SetPlaying(playing == JNI_TRUE, PadRouter::Now());
++        g_app->tv_touch.SetPlaying(playing == JNI_TRUE, PadRouter::Now());
+     }
+ }
+ 
+@@ -374,4 +440,78 @@ JNIEXPORT jint JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeXrStatus
+            (g_app->xr_status.controller_tracked ? 4 : 0) | (refresh_rate << 8);
+ }
+ 
++/// Starts TV mode's server: `name` is what companions show for this headset, `page` the web
++/// companion page.
++/// `state` is the file the players' places and the headset player's controls are kept in.
++JNIEXPORT jboolean JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeStartTv(
++    JNIEnv* env, jobject, jstring name, jstring page, jstring state) {
++    if (!g_app) {
++        return JNI_FALSE;
++    }
++    g_app->tv.SetWebPage(ToString(env, page));
++    g_app->tv.SetStateFile(ToString(env, state));
++    return g_app->tv.Start(ToString(env, name)) ? JNI_TRUE : JNI_FALSE;
++}
++
++/// How many companions and browsers watch the TV picture.
++JNIEXPORT jint JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeTvViewers(JNIEnv*,
++                                                                                  jobject) {
++    return g_app ? static_cast<jint>(g_app->tv.Viewers()) : 0;
++}
++
++/// Who plays as whom, as JSON (see TvServer::PlayersJson).
++JNIEXPORT jstring JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeTvPlayers(JNIEnv* env,
++                                                                                    jobject) {
++    return env->NewStringUTF(g_app ? g_app->tv.PlayersJson().c_str() : "{}");
++}
++
++/// A gamepad paired to the headset that is not the headset player's: one of the TV players.
++/// Sticks from -1 to 1 (to the right, towards the player), triggers 0 to 1.
++JNIEXPORT void JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeTvPad(
++    JNIEnv* env, jobject, jstring device, jstring name, jint buttons, jfloat left_x, jfloat left_y,
++    jfloat right_x, jfloat right_y, jfloat left_trigger, jfloat right_trigger) {
++    if (!g_app) {
++        return;
++    }
++    PadState pad;
++    pad.buttons = static_cast<uint32_t>(buttons);
++    pad.left_x = StickByte(left_x);
++    pad.left_y = StickByte(left_y);
++    pad.right_x = StickByte(right_x);
++    pad.right_y = StickByte(right_y);
++    pad.left_trigger = TriggerByte(left_trigger);
++    pad.right_trigger = TriggerByte(right_trigger);
++    g_app->tv.SetLocalController("quest:" + ToString(env, device), ToString(env, name), pad,
++                                 "Quest");
++}
++
++JNIEXPORT void JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeTvPadGone(JNIEnv* env,
++                                                                                  jobject,
++                                                                                  jstring device) {
++    if (g_app) {
++        g_app->tv.RemoveController("quest:" + ToString(env, device));
++    }
++}
++
++/// What the headset player plays with, chosen before the game starts, for the whole session:
++/// 0 the gamepad (`gamepad_name`), 1 the headset's own controllers.
++JNIEXPORT void JNICALL Java_com_astrobotquest_vrhost_MainActivity_nativeSetVrControls(
++    JNIEnv* env, jobject, jint controls, jstring gamepad_name) {
++    if (!g_app) {
++        return;
++    }
++    std::string name = controls == 1 ? "Touch controllers" : ToString(env, gamepad_name);
++    if (name.empty()) {
++        name = "Gamepad";
++    }
++    {
++        std::scoped_lock lock{g_app->vr_name_mutex};
++        g_app->vr_name = name;
++    }
++    LOGI("the headset player plays with %s, until the app starts again", name.c_str());
++    g_app->vr_controls = controls;
++    g_app->pads.SetControls(controls, PadRouter::Now());
++    g_app->tv.ShowVrControls(controls);
++}
++
+ } // extern "C"
+diff --git a/quest-host/cpp/pad_router.h b/quest-host/cpp/pad_router.h
+index f1edfaa..4bc6a96 100644
+--- a/quest-host/cpp/pad_router.h
++++ b/quest-host/cpp/pad_router.h
+@@ -191,7 +191,26 @@ public:
+     /// To be called for every picture the headset shows: it is also what keeps time for
+     /// buttons that are held and for the stick's finger.
+     void SetTouch(const TouchState& state, double now) {
++        std::function<void(const TouchState&, double)> tap_;
++        {
++            std::scoped_lock lock{mutex};
++            tap_ = tap;
++            SetTouchLocked(state, now);
++        }
++        if (tap_) {
++            tap_(state, now);
++        }
++    }
++
++    /// Called with what the headset's controllers say, every time, after the router has
++    /// taken it and without its lock: for another router that plays them for another player.
++    void SetTouchTap(std::function<void(const TouchState&, double)> tap_) {
+         std::scoped_lock lock{mutex};
++        tap = std::move(tap_);
++    }
++
++private:
++    void SetTouchLocked(const TouchState& state, double now) {
+         const TouchState next = state.present ? state : TouchState{};
+         // (Triggers and grips are left out: a pinch of the fingers must never count.)
+         const bool used =
+@@ -205,12 +224,24 @@ public:
+         Publish(now);
+     }
+ 
++public:
+     /// Without the headset's controllers: time has passed.
+     void Tick(double now) {
+         std::scoped_lock lock{mutex};
+         Publish(now);
+     }
+ 
++    /// What the headset player plays with, as chosen before the game starts: 0 the gamepad
++    /// and nothing else, 1 the headset's own controllers and nothing else (whatever the other
++    /// does, and whether it comes or goes), 2 whichever was used last (the start-up menu's
++    /// time, and the default).
++    void SetControls(int controls_, double now) {
++        std::scoped_lock lock{mutex};
++        controls = controls_;
++        Arbitrate(false, false);
++        Publish(now);
++    }
++
+     /// The player chose with this one in the host's menu: it is what they hold.
+     void Use(Source wanted, double now) {
+         std::scoped_lock lock{mutex};
+@@ -284,6 +315,13 @@ private:
+     /// Decides which of the two the game is played with.
+     void Arbitrate(bool gamepad_used, bool touch_used) {
+         Source wanted = source;
++        if (controls == 0 || controls == 1) {
++            // Chosen for good: the other one never plays, even while this one is away.
++            wanted = controls == 0 ? (gamepad_connected ? Source::Gamepad : Source::None)
++                                   : (touch.present ? Source::Touch : Source::None);
++            Switch(wanted);
++            return;
++        }
+         if (gamepad_used && gamepad_connected) {
+             wanted = Source::Gamepad;
+         }
+@@ -299,6 +337,10 @@ private:
+             wanted = gamepad_connected ? Source::Gamepad
+                                        : touch.present ? Source::Touch : Source::None;
+         }
++        Switch(wanted);
++    }
++
++    void Switch(Source wanted) {
+         if (wanted == source) {
+             return;
+         }
+@@ -567,6 +609,8 @@ private:
+     std::function<void(const char*)> notice;
+     bool stick_touchpad{true};
+     int pad_hand{1};
++    std::function<void(const TouchState&, double)> tap;
++    int controls{2};
+ 
+     bool playing{};
+     Source source{Source::None};
+diff --git a/quest-host/cpp/tv_encoder_android.cpp b/quest-host/cpp/tv_encoder_android.cpp
+new file mode 100644
+index 0000000..93078c0
+--- /dev/null
++++ b/quest-host/cpp/tv_encoder_android.cpp
+@@ -0,0 +1,200 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// TV mode's H.264 encoder on Android: the hardware encoder through MediaCodec, fed NV12 bytes.
++
++#include <cstring>
++#include <deque>
++
++#include <media/NdkMediaCodec.h>
++#include <media/NdkMediaFormat.h>
++
++#include "log.h"
++#include "tv_server.h"
++
++namespace {
++
++constexpr int32_t ColorFormatYuv420SemiPlanar = 21; // MediaCodecInfo.CodecCapabilities
++constexpr int32_t ProfileBaseline = 1;              // AVCProfileBaseline: no B frames
++constexpr int32_t BitrateModeCbr = 2;
++constexpr uint32_t BufferFlagKeyFrame = 1;
++constexpr uint32_t BufferFlagCodecConfig = 2;
++
++class MediaCodecEncoder final : public TvEncoder {
++public:
++    ~MediaCodecEncoder() override {
++        Stop();
++    }
++
++    bool Start(uint32_t width_, uint32_t height_, uint32_t rate, uint32_t bitrate) override {
++        width = width_;
++        height = height_;
++        codec = AMediaCodec_createEncoderByType("video/avc");
++        if (!codec) {
++            LOGE("tv: no video/avc encoder");
++            return false;
++        }
++        AMediaFormat* format = AMediaFormat_new();
++        AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/avc");
++        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, int32_t(width));
++        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, int32_t(height));
++        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, ColorFormatYuv420SemiPlanar);
++        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BIT_RATE, int32_t(bitrate));
++        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, int32_t(rate));
++        // A key frame every 2 s, and on request whenever somebody joins or lost data.
++        AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 2);
++        AMediaFormat_setInt32(format, "bitrate-mode", BitrateModeCbr);
++        AMediaFormat_setInt32(format, "profile", ProfileBaseline);
++        AMediaFormat_setInt32(format, "level", 0x200); // AVCLevel31: 1280x720 at 30
++        AMediaFormat_setInt32(format, "latency", 1);
++        AMediaFormat_setInt32(format, "priority", 0); // real time
++        AMediaFormat_setInt32(format, "max-bframes", 0);
++        AMediaFormat_setInt32(format, "prepend-sps-pps-to-idr-frames", 1);
++        // What PlayStation titles hand the TV: BT.709, limited range. Said in the stream, so
++        // that the TV shows the colours the game meant.
++        AMediaFormat_setInt32(format, "color-standard", 1); // COLOR_STANDARD_BT709
++        AMediaFormat_setInt32(format, "color-range", 2);    // COLOR_RANGE_LIMITED
++        AMediaFormat_setInt32(format, "color-transfer", 3); // COLOR_TRANSFER_SDR_VIDEO
++        media_status_t status = AMediaCodec_configure(codec, format, nullptr, nullptr,
++                                                      AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
++        if (status != AMEDIA_OK) {
++            // Some encoders refuse keys they do not know: try again with only the plain ones.
++            LOGW("tv: encoder configure %d, retrying with fewer settings", status);
++            AMediaFormat_delete(format);
++            format = AMediaFormat_new();
++            AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "video/avc");
++            AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, int32_t(width));
++            AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, int32_t(height));
++            AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT,
++                                  ColorFormatYuv420SemiPlanar);
++            AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_BIT_RATE, int32_t(bitrate));
++            AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, int32_t(rate));
++            AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 2);
++            status = AMediaCodec_configure(codec, format, nullptr, nullptr,
++                                           AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
++        }
++        AMediaFormat_delete(format);
++        if (status != AMEDIA_OK) {
++            LOGE("tv: encoder configure failed: %d", status);
++            AMediaCodec_delete(codec);
++            codec = nullptr;
++            return false;
++        }
++        if (AMediaCodec_start(codec) != AMEDIA_OK) {
++            LOGE("tv: encoder start failed");
++            AMediaCodec_delete(codec);
++            codec = nullptr;
++            return false;
++        }
++        stride = int32_t(width);
++        slice_height = int32_t(height);
++        if (AMediaFormat* input = AMediaCodec_getInputFormat(codec)) {
++            int32_t value = 0;
++            if (AMediaFormat_getInt32(input, "stride", &value) && value >= int32_t(width)) {
++                stride = value;
++            }
++            if (AMediaFormat_getInt32(input, "slice-height", &value) && value >= int32_t(height)) {
++                slice_height = value;
++            }
++            AMediaFormat_delete(input);
++        }
++        LOGI("tv: MediaCodec H.264 %ux%u, input stride %d slice height %d", width, height, stride,
++             slice_height);
++        return true;
++    }
++
++    void Stop() override {
++        if (codec) {
++            AMediaCodec_stop(codec);
++            AMediaCodec_delete(codec);
++            codec = nullptr;
++        }
++    }
++
++    bool Encode(const uint8_t* nv12, int64_t time_us) override {
++        if (!codec) {
++            return false;
++        }
++        const ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 2000);
++        if (index < 0) {
++            return false;
++        }
++        size_t capacity = 0;
++        uint8_t* buffer = AMediaCodec_getInputBuffer(codec, size_t(index), &capacity);
++        const size_t needed = size_t(stride) * slice_height + size_t(stride) * height / 2;
++        if (!buffer || capacity < needed) {
++            LOGE("tv: encoder input buffer too small (%zu < %zu)", capacity, needed);
++            AMediaCodec_queueInputBuffer(codec, size_t(index), 0, 0, time_us, 0);
++            return false;
++        }
++        for (uint32_t row = 0; row < height; ++row) {
++            std::memcpy(buffer + size_t(row) * stride, nv12 + size_t(row) * width, width);
++        }
++        const uint8_t* chroma = nv12 + size_t(width) * height;
++        uint8_t* chroma_out = buffer + size_t(stride) * slice_height;
++        for (uint32_t row = 0; row < height / 2; ++row) {
++            std::memcpy(chroma_out + size_t(row) * stride, chroma + size_t(row) * width, width);
++        }
++        AMediaCodec_queueInputBuffer(codec, size_t(index), 0, needed, uint64_t(time_us), 0);
++        return true;
++    }
++
++    void Drain(std::vector<Unit>& out) override {
++        if (!codec) {
++            return;
++        }
++        for (;;) {
++            AMediaCodecBufferInfo info{};
++            const ssize_t index = AMediaCodec_dequeueOutputBuffer(codec, &info, 0);
++            if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED ||
++                index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
++                continue;
++            }
++            if (index < 0) {
++                return;
++            }
++            size_t capacity = 0;
++            const uint8_t* buffer = AMediaCodec_getOutputBuffer(codec, size_t(index), &capacity);
++            if (buffer && info.size > 0) {
++                Unit unit;
++                unit.data.assign(buffer + info.offset, buffer + info.offset + info.size);
++                unit.key = (info.flags & BufferFlagKeyFrame) != 0;
++                unit.config = (info.flags & BufferFlagCodecConfig) != 0;
++                unit.time_us = info.presentationTimeUs;
++                out.push_back(std::move(unit));
++            }
++            AMediaCodec_releaseOutputBuffer(codec, size_t(index), false);
++        }
++    }
++
++    void SetBitrate(uint32_t bitrate) override {
++        if (!codec) {
++            return;
++        }
++        AMediaFormat* params = AMediaFormat_new();
++        AMediaFormat_setInt32(params, "video-bitrate", int32_t(bitrate));
++        AMediaCodec_setParameters(codec, params);
++        AMediaFormat_delete(params);
++    }
++
++    void RequestKeyFrame() override {
++        if (!codec) {
++            return;
++        }
++        AMediaFormat* params = AMediaFormat_new();
++        AMediaFormat_setInt32(params, "request-sync", 0);
++        AMediaCodec_setParameters(codec, params);
++        AMediaFormat_delete(params);
++    }
++
++private:
++    AMediaCodec* codec{};
++    uint32_t width{};
++    uint32_t height{};
++    int32_t stride{};
++    int32_t slice_height{};
++};
++
++} // namespace
++
++std::unique_ptr<TvEncoder> TvEncoder::Create() {
++    return std::make_unique<MediaCodecEncoder>();
++}
+diff --git a/quest-host/cpp/tv_server.cpp b/quest-host/cpp/tv_server.cpp
+new file mode 100644
+index 0000000..fe40d44
+--- /dev/null
++++ b/quest-host/cpp/tv_server.cpp
+@@ -0,0 +1,1457 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include "tv_server.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cctype>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <deque>
++
++#include <arpa/inet.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include "log.h"
++
++namespace {
++
++// --- SHA-1 and base64, for the WebSocket handshake ----------------------------------------------
++
++std::array<uint8_t, 20> Sha1(const std::string& text) {
++    uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
++    std::vector<uint8_t> message(text.begin(), text.end());
++    const uint64_t bits = uint64_t{message.size()} * 8;
++    message.push_back(0x80);
++    while (message.size() % 64 != 56) {
++        message.push_back(0);
++    }
++    for (int i = 7; i >= 0; --i) {
++        message.push_back(static_cast<uint8_t>(bits >> (i * 8)));
++    }
++    const auto rotl = [](uint32_t value, int count) {
++        return (value << count) | (value >> (32 - count));
++    };
++    for (size_t chunk = 0; chunk < message.size(); chunk += 64) {
++        uint32_t w[80];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = uint32_t{message[chunk + i * 4]} << 24 |
++                   uint32_t{message[chunk + i * 4 + 1]} << 16 |
++                   uint32_t{message[chunk + i * 4 + 2]} << 8 | uint32_t{message[chunk + i * 4 + 3]};
++        }
++        for (int i = 16; i < 80; ++i) {
++            w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
++        }
++        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
++        for (int i = 0; i < 80; ++i) {
++            uint32_t f, k;
++            if (i < 20) {
++                f = (b & c) | (~b & d);
++                k = 0x5A827999;
++            } else if (i < 40) {
++                f = b ^ c ^ d;
++                k = 0x6ED9EBA1;
++            } else if (i < 60) {
++                f = (b & c) | (b & d) | (c & d);
++                k = 0x8F1BBCDC;
++            } else {
++                f = b ^ c ^ d;
++                k = 0xCA62C1D6;
++            }
++            const uint32_t temp = rotl(a, 5) + f + e + k + w[i];
++            e = d;
++            d = c;
++            c = rotl(b, 30);
++            b = a;
++            a = temp;
++        }
++        h[0] += a;
++        h[1] += b;
++        h[2] += c;
++        h[3] += d;
++        h[4] += e;
++    }
++    std::array<uint8_t, 20> digest{};
++    for (int i = 0; i < 5; ++i) {
++        for (int j = 0; j < 4; ++j) {
++            digest[i * 4 + j] = static_cast<uint8_t>(h[i] >> (24 - j * 8));
++        }
++    }
++    return digest;
++}
++
++std::string Base64(const uint8_t* data, size_t size) {
++    static constexpr char table[] =
++        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++    std::string out;
++    for (size_t i = 0; i < size; i += 3) {
++        const uint32_t value = uint32_t{data[i]} << 16 |
++                               (i + 1 < size ? uint32_t{data[i + 1]} << 8 : 0) |
++                               (i + 2 < size ? uint32_t{data[i + 2]} : 0);
++        out.push_back(table[(value >> 18) & 63]);
++        out.push_back(table[(value >> 12) & 63]);
++        out.push_back(i + 1 < size ? table[(value >> 6) & 63] : '=');
++        out.push_back(i + 2 < size ? table[value & 63] : '=');
++    }
++    return out;
++}
++
++std::string JsonString(const std::string& text) {
++    std::string out = "\"";
++    for (const char c : text) {
++        if (c == '"' || c == '\\') {
++            out.push_back('\\');
++            out.push_back(c);
++        } else if (static_cast<unsigned char>(c) < 0x20) {
++            char escaped[8];
++            std::snprintf(escaped, sizeof(escaped), "\\u%04x", c);
++            out += escaped;
++        } else {
++            out.push_back(c);
++        }
++    }
++    return out + "\"";
++}
++
++std::vector<uint8_t> WsFrame(uint8_t opcode, const uint8_t* data, size_t size) {
++    std::vector<uint8_t> frame;
++    frame.reserve(size + 10);
++    frame.push_back(static_cast<uint8_t>(0x80 | opcode));
++    if (size < 126) {
++        frame.push_back(static_cast<uint8_t>(size));
++    } else if (size < 65536) {
++        frame.push_back(126);
++        frame.push_back(static_cast<uint8_t>(size >> 8));
++        frame.push_back(static_cast<uint8_t>(size));
++    } else {
++        frame.push_back(127);
++        for (int i = 7; i >= 0; --i) {
++            frame.push_back(static_cast<uint8_t>(uint64_t{size} >> (i * 8)));
++        }
++    }
++    frame.insert(frame.end(), data, data + size);
++    return frame;
++}
++
++bool SendAll(int fd, const uint8_t* data, size_t size) {
++    while (size > 0) {
++        const ssize_t sent = ::send(fd, data, size, MSG_NOSIGNAL);
++        if (sent < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return false;
++        }
++        data += sent;
++        size -= static_cast<size_t>(sent);
++    }
++    return true;
++}
++
++bool StartsWithKeyFrame(const std::vector<uint8_t>& unit, bool& has_parameter_sets) {
++    // Looks through the NAL units for an IDR slice and for SPS/PPS.
++    bool idr = false;
++    has_parameter_sets = false;
++    for (size_t i = 0; i + 3 < unit.size(); ++i) {
++        if (unit[i] == 0 && unit[i + 1] == 0 && unit[i + 2] == 1) {
++            const uint8_t type = unit[i + 3] & 0x1f;
++            idr |= type == 5;
++            has_parameter_sets |= type == 7;
++            i += 2;
++        }
++    }
++    return idr;
++}
++
++} // namespace
++
++struct TvServer::Client {
++    int fd{-1};
++    uint32_t id{};
++    std::string address;
++    bool websocket{};
++    std::atomic<bool> alive{true};
++    std::mutex mutex;
++    std::condition_variable cv;
++    std::deque<std::vector<uint8_t>> queue;
++    size_t queued_video{};
++    /// When each video message still in the queue was put there, oldest first.
++    std::deque<std::chrono::steady_clock::time_point> video_times;
++    bool waiting_key{true};
++    std::thread sender;
++    std::map<uint8_t, std::string> pad_names;
++    /// What the keys of its gamepads start with: "c<n>:" until it says who it is for good.
++    std::string prefix;
++    std::string device;
++};
++
++TvServer::TvServer() = default;
++
++TvServer::~TvServer() {
++    Stop();
++}
++
++void TvServer::SetWebPage(std::string html) {
++    std::scoped_lock lock{page_mutex};
++    page = std::move(html);
++}
++
++bool TvServer::Start(const std::string& name_, uint16_t port_) {
++    if (running) {
++        return true;
++    }
++    name = name_;
++    port = port_;
++    listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (listen_fd < 0) {
++        LOGE("tv: socket: %s", std::strerror(errno));
++        return false;
++    }
++    const int one = 1;
++    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++    sockaddr_in address{};
++    address.sin_family = AF_INET;
++    address.sin_port = htons(port);
++    address.sin_addr.s_addr = htonl(INADDR_ANY);
++    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
++        ::listen(listen_fd, 8) != 0) {
++        LOGE("tv: cannot listen on port %u: %s", port, std::strerror(errno));
++        ::close(listen_fd);
++        listen_fd = -1;
++        return false;
++    }
++    running = true;
++    accept_thread = std::thread{[this] { AcceptLoop(); }};
++    beacon_thread = std::thread{[this] { BeaconLoop(); }};
++    encode_thread = std::thread{[this] { EncodeLoop(); }};
++    audio_thread = std::thread{[this] { AudioLoop(); }};
++    LOGI("tv: serving on port %u", port);
++    return true;
++}
++
++void TvServer::Stop() {
++    if (!running.exchange(false)) {
++        return;
++    }
++    if (listen_fd >= 0) {
++        ::shutdown(listen_fd, SHUT_RDWR);
++        ::close(listen_fd);
++        listen_fd = -1;
++    }
++    {
++        std::scoped_lock lock{clients_mutex};
++        for (auto& client : clients) {
++            client->alive = false;
++            ::shutdown(client->fd, SHUT_RDWR);
++            client->cv.notify_all();
++        }
++    }
++    for (auto* thread : {&accept_thread, &beacon_thread, &encode_thread, &audio_thread}) {
++        if (thread->joinable()) {
++            thread->join();
++        }
++    }
++    // Client threads are detached; they end once their sockets are shut down.
++}
++
++// --- players --------------------------------------------------------------------------------
++
++void TvServer::SetViewersChanged(std::function<void(size_t)> callback) {
++    std::scoped_lock lock{viewers_mutex};
++    viewers_changed = std::move(callback);
++}
++
++void TvServer::NoteViewers() {
++    std::scoped_lock lock{viewers_mutex};
++    if (viewers_changed) {
++        viewers_changed(viewers.load());
++    }
++}
++
++void TvServer::SetPadSink(PadSink sink_) {
++    std::scoped_lock lock{players_mutex};
++    sink = std::move(sink_);
++    sent_present.fill(false);
++    RouteLocked();
++}
++
++void TvServer::SetLocalController(const std::string& key, const std::string& controller_name,
++                                  const PadState& pad, const std::string& device) {
++    bool roster_changed = false;
++    {
++        std::scoped_lock lock{players_mutex};
++        auto [it, added] = controllers.try_emplace(key);
++        auto& controller = it->second;
++        if (added) {
++            controller.key = key;
++            controller.remote = false;
++            controller.device = device;
++            controller.player = PlaceLocked(key, key == "headset", -1);
++            roster_changed = true;
++        }
++        if (controller.name != controller_name) {
++            controller.name = controller_name;
++            roster_changed = true;
++        }
++        controller.pad = pad;
++        controller.seen = std::chrono::steady_clock::now();
++        RouteLocked();
++    }
++    if (roster_changed) {
++        SendPlayers();
++    }
++}
++
++void TvServer::RemoveController(const std::string& key) {
++    bool removed = false;
++    {
++        std::scoped_lock lock{players_mutex};
++        removed = controllers.erase(key) > 0;
++        if (removed) {
++            RouteLocked();
++        }
++    }
++    if (removed) {
++        SendPlayers();
++    }
++}
++
++void TvServer::Assign(const std::string& key, int player) {
++    {
++        std::scoped_lock lock{players_mutex};
++        auto it = controllers.find(key);
++        if (it == controllers.end() || player < -1 || player >= Players) {
++            return;
++        }
++        const int old_player = it->second.player;
++        if (player >= 0) {
++            for (auto& [other_key, other] : controllers) {
++                if (other_key != key && other.player == player) {
++                    other.player = old_player;
++                    locks[other_key] = old_player;
++                }
++            }
++            // One that is away now and locked to that player gives the place up as well.
++            for (auto& [other_key, locked] : locks) {
++                if (other_key != key && locked == player && !controllers.count(other_key)) {
++                    locked = -2; // (Placed anew when it comes back.)
++                }
++            }
++        }
++        it->second.player = player;
++        locks[key] = player;
++        SaveStateLocked();
++        LOGI("tv: %s plays as %d", key.c_str(), player + 1);
++        RouteLocked();
++    }
++    SendPlayers();
++}
++
++int TvServer::PlaceLocked(const std::string& key, bool headset, int seat) {
++    std::array<std::string, Players> holder{};
++    for (const auto& [other_key, other] : controllers) {
++        if (other_key != key && other.player >= 0 && other.player < Players) {
++            holder[other.player] = other_key;
++        }
++    }
++    if (headset) {
++        // The headset player is player 1, whatever was there.
++        if (!holder[0].empty()) {
++            controllers[holder[0]].player = -1;
++            locks[holder[0]] = -1;
++        }
++        return 0;
++    }
++    // A client's own gamepad plays in its place if nothing does yet; a controller paired to the
++    // headset goes back to the place it was picked for, if that is still empty; anything else
++    // waits, free, to be picked.
++    int player = seat;
++    if (player < 1) {
++        const auto lock = locks.find(key);
++        player = lock != locks.end() ? lock->second : -1;
++    }
++    if (player < 1 || player >= Players || !holder[player].empty()) {
++        return -1;
++    }
++    locks[key] = player;
++    SaveStateLocked();
++    return player;
++}
++
++int TvServer::SeatOfLocked(const std::string& prefix) const {
++    for (int seat = 1; seat < Players; ++seat) {
++        if (seat_owner[seat] == prefix) {
++            return seat;
++        }
++    }
++    return -1;
++}
++
++int TvServer::ClaimSeatLocked(const std::string& prefix, const std::string& device,
++                              int preferred) {
++    int seat = SeatOfLocked(prefix);
++    if (seat < 0) {
++        const auto kept = seat_locks.find(prefix);
++        for (int candidate : {kept != seat_locks.end() ? kept->second : -1, preferred, 1, 2, 3}) {
++            if (candidate >= 1 && candidate < Players && seat_owner[candidate].empty()) {
++                seat = candidate;
++                break;
++            }
++        }
++    }
++    if (seat < 0) {
++        return -1;
++    }
++    seat_owner[seat] = prefix;
++    seat_name[seat] = device;
++    seat_locks[prefix] = seat;
++    SaveStateLocked();
++    return seat;
++}
++
++void TvServer::ReleaseSeatLocked(const std::string& prefix) {
++    for (int seat = 1; seat < Players; ++seat) {
++        if (seat_owner[seat] == prefix) {
++            seat_owner[seat].clear();
++            seat_name[seat].clear();
++        }
++    }
++}
++
++void TvServer::SendYou(Client& client) {
++    int seat;
++    {
++        std::scoped_lock lock{players_mutex};
++        seat = SeatOfLocked(client.prefix);
++    }
++    const std::string you = "{\"type\":\"you\",\"prefix\":" + JsonString(client.prefix) +
++                            ",\"address\":" + JsonString(client.address) +
++                            ",\"seat\":" + std::to_string(seat) + "}";
++    auto frame = WsFrame(0x1, reinterpret_cast<const uint8_t*>(you.data()), you.size());
++    std::scoped_lock client_lock{client.mutex};
++    client.queue.push_back(std::move(frame));
++    client.cv.notify_one();
++}
++
++void TvServer::SaveStateLocked() {
++    if (state_path.empty()) {
++        return;
++    }
++    std::string text;
++    for (const auto& [key, player] : locks) {
++        if (player >= -1) {
++            text += "lock " + std::to_string(player) + " " + key + "\n";
++        }
++    }
++    for (const auto& [prefix, seat] : seat_locks) {
++        text += "seat " + std::to_string(seat) + " " + prefix + "\n";
++    }
++    const std::string temporary = state_path + ".new";
++    if (FILE* file = std::fopen(temporary.c_str(), "w")) {
++        std::fwrite(text.data(), 1, text.size(), file);
++        std::fclose(file);
++        std::rename(temporary.c_str(), state_path.c_str());
++    }
++}
++
++void TvServer::SetStateFile(const std::string& path) {
++    std::scoped_lock lock{players_mutex};
++    state_path = path;
++    FILE* file = std::fopen(path.c_str(), "r");
++    if (!file) {
++        return;
++    }
++    char line[512];
++    while (std::fgets(line, sizeof(line), file)) {
++        std::string text{line};
++        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
++            text.pop_back();
++        }
++        int value = 0;
++        char key[480];
++        if (std::sscanf(text.c_str(), "lock %d %479s", &value, key) == 2 && value >= -1 &&
++                   value < Players) {
++            locks[key] = value;
++        } else if (std::sscanf(text.c_str(), "seat %d %479s", &value, key) == 2 && value >= 1 &&
++                   value < Players) {
++            seat_locks[key] = value;
++        }
++    }
++    std::fclose(file);
++    LOGI("tv: %zu controllers remembered", locks.size());
++}
++
++void TvServer::ShowVrControls(int controls) {
++    {
++        std::scoped_lock lock{players_mutex};
++        if (vr_controls == controls) {
++            return;
++        }
++        vr_controls = controls;
++    }
++    SendPlayers();
++}
++
++void TvServer::RouteLocked() {
++    if (!sink) {
++        return;
++    }
++    std::array<PadState, Players> pads{};
++    std::array<bool, Players> present{};
++    for (const auto& [key, controller] : controllers) {
++        if (controller.player >= 0 && controller.player < Players) {
++            pads[controller.player] = controller.pad;
++            present[controller.player] = true;
++        }
++    }
++    for (int player = 0; player < Players; ++player) {
++        if (!(pads[player] == sent_pads[player]) || present[player] != sent_present[player]) {
++            sent_pads[player] = pads[player];
++            sent_present[player] = present[player];
++            sink(player, pads[player], present[player]);
++        }
++    }
++}
++
++void TvServer::ExpireRemote() {
++    bool changed = false;
++    {
++        std::scoped_lock lock{players_mutex};
++        const auto now = std::chrono::steady_clock::now();
++        for (auto it = controllers.begin(); it != controllers.end();) {
++            if (it->second.remote && now - it->second.seen > std::chrono::seconds{3}) {
++                it = controllers.erase(it);
++                changed = true;
++            } else {
++                ++it;
++            }
++        }
++        if (changed) {
++            RouteLocked();
++        }
++    }
++    if (changed) {
++        SendPlayers();
++    }
++}
++
++std::string TvServer::PlayersJson() {
++    std::string json = "{\"type\":\"players\",\"name\":" + JsonString(name) +
++                       ",\"viewers\":" + std::to_string(viewers.load());
++    std::scoped_lock lock{players_mutex};
++    json += ",\"vr_controls\":" + std::to_string(vr_controls) + ",\"controllers\":[";
++    bool first = true;
++    for (const auto& [key, controller] : controllers) {
++        json += first ? "" : ",";
++        first = false;
++        json += "{\"key\":" + JsonString(key) + ",\"name\":" + JsonString(controller.name) +
++                ",\"device\":" + JsonString(controller.device) +
++                ",\"player\":" + std::to_string(controller.player) +
++                ",\"remote\":" + (controller.remote ? "true" : "false") +
++                ",\"local\":" + (key.rfind("quest:", 0) == 0 ? "true" : "false") + "}";
++    }
++    json += "],\"seats\":[";
++    for (int seat = 0; seat < Players; ++seat) {
++        json += (seat ? "," : "") + JsonString(seat_name[seat]);
++    }
++    return json + "]}";
++}
++
++void TvServer::SendPlayers() {
++    const std::string json = PlayersJson();
++    Broadcast(WsFrame(0x1, reinterpret_cast<const uint8_t*>(json.data()), json.size()), false);
++}
++
++// --- pictures ------------------------------------------------------------------------------
++
++void TvServer::SubmitPicture(const uint8_t* nv12, uint32_t width, uint32_t height) {
++    if (viewers.load() == 0 || width == 0 || height == 0) {
++        return;
++    }
++    std::scoped_lock lock{picture_mutex};
++    const size_t size = size_t{width} * height * 3 / 2;
++    picture.assign(nv12, nv12 + size);
++    picture_width = width;
++    picture_height = height;
++    picture_new = true;
++}
++
++void TvServer::EncodeLoop() {
++    std::unique_ptr<TvEncoder> encoder;
++    uint32_t width = 0, height = 0;
++    std::vector<uint8_t> local;
++    std::vector<TvEncoder::Unit> units;
++    const auto start = std::chrono::steady_clock::now();
++    auto last_expire = start;
++    auto last_key_request = start - std::chrono::seconds{1};
++    auto last_congestion = start;
++    uint32_t bitrate_full = 0, bitrate_now = 0;
++    while (running) {
++        bool have = false;
++        uint32_t new_width = 0, new_height = 0;
++        {
++            std::scoped_lock lock{picture_mutex};
++            if (picture_new) {
++                local.swap(picture);
++                new_width = picture_width;
++                new_height = picture_height;
++                picture_new = false;
++                have = true;
++            }
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (now - last_expire > std::chrono::seconds{1}) {
++            last_expire = now;
++            ExpireRemote();
++        }
++        if (viewers.load() == 0 && encoder) {
++            encoder->Stop();
++            encoder.reset();
++            width = height = 0;
++            // The next viewer learns the size when the stream starts again.
++            std::scoped_lock lock{config_mutex};
++            stream_width = stream_height = 0;
++            config.clear();
++        }
++        if (have) {
++            if (!encoder || new_width != width || new_height != height) {
++                if (encoder) {
++                    encoder->Stop();
++                }
++                encoder = TvEncoder::Create();
++                width = new_width;
++                height = new_height;
++                // About 0.15 bits a pixel at 30 a second: 4 Mbit/s for 1280x720.
++                const uint32_t bitrate = std::max<uint32_t>(1'000'000, width * height * 30 / 7);
++                bitrate_full = bitrate;
++                bitrate_now = bitrate;
++                if (!encoder || !encoder->Start(width, height, 30, bitrate)) {
++                    LOGE("tv: no H.264 encoder for %ux%u", width, height);
++                    encoder.reset();
++                    width = height = 0;
++                    continue;
++                }
++                {
++                    std::scoped_lock lock{config_mutex};
++                    config.clear();
++                    stream_width = width;
++                    stream_height = height;
++                }
++                const uint8_t hello[7] = {0x01,
++                                          static_cast<uint8_t>(width >> 8),
++                                          static_cast<uint8_t>(width),
++                                          static_cast<uint8_t>(height >> 8),
++                                          static_cast<uint8_t>(height),
++                                          0,
++                                          30};
++                Broadcast(WsFrame(0x2, hello, sizeof(hello)), false);
++                {
++                    std::scoped_lock lock{clients_mutex};
++                    for (auto& client : clients) {
++                        std::scoped_lock client_lock{client->mutex};
++                        client->waiting_key = true;
++                    }
++                }
++                LOGI("tv: encoding %ux%u at %u bit/s", width, height, bitrate);
++            }
++            // (A key frame at most twice a second: they are what fills the Wi-Fi.)
++            if (now - last_key_request > std::chrono::milliseconds{500} &&
++                key_wanted.exchange(false)) {
++                last_key_request = now;
++                encoder->RequestKeyFrame();
++            }
++            // The bit rate follows what the slowest viewer's Wi-Fi takes: down by a third when
++            // pictures had to be dropped, back up a tenth every five quiet seconds.
++            if (congested.exchange(false)) {
++                const uint32_t lower = std::max<uint32_t>(800'000, bitrate_now * 2 / 3);
++                if (lower != bitrate_now) {
++                    bitrate_now = lower;
++                    encoder->SetBitrate(bitrate_now);
++                    LOGI("tv: the stream goes down to %u bit/s", bitrate_now);
++                }
++                last_congestion = now;
++            } else if (bitrate_now < bitrate_full &&
++                       now - last_congestion > std::chrono::seconds{5}) {
++                bitrate_now = std::min(bitrate_full, bitrate_now + bitrate_full / 10);
++                last_congestion = now;
++                encoder->SetBitrate(bitrate_now);
++            }
++            const int64_t time_us =
++                std::chrono::duration_cast<std::chrono::microseconds>(now - start).count();
++            encoder->Encode(local.data(), time_us);
++        }
++        if (encoder) {
++            units.clear();
++            encoder->Drain(units);
++            for (auto& unit : units) {
++                if (unit.config) {
++                    std::scoped_lock lock{config_mutex};
++                    config = unit.data;
++                    continue;
++                }
++                bool has_parameter_sets = false;
++                const bool key = unit.key || StartsWithKeyFrame(unit.data, has_parameter_sets);
++                std::vector<uint8_t> message;
++                message.reserve(unit.data.size() + 16 + config.size());
++                message.push_back(0x02);
++                message.push_back(key ? 1 : 0);
++                for (int i = 7; i >= 0; --i) {
++                    message.push_back(static_cast<uint8_t>(uint64_t(unit.time_us) >> (i * 8)));
++                }
++                if (key && !has_parameter_sets) {
++                    std::scoped_lock lock{config_mutex};
++                    message.insert(message.end(), config.begin(), config.end());
++                }
++                message.insert(message.end(), unit.data.begin(), unit.data.end());
++                Broadcast(WsFrame(0x2, message.data(), message.size()), true);
++            }
++        }
++        if (!have) {
++            std::this_thread::sleep_for(std::chrono::milliseconds{3});
++        }
++    }
++    if (encoder) {
++        encoder->Stop();
++    }
++}
++
++// --- sound ---------------------------------------------------------------------------------
++
++namespace {
++/// Sound kept for a port at most, and what a port has before it is mixed in (again): a little
++/// room for the game's uneven pace, never a growing delay.
++constexpr size_t AudioMostFrames = TvServer::AudioRate / 4;
++constexpr size_t AudioStartFrames = TvServer::AudioRate * 3 / 50;
++constexpr size_t AudioChunkFrames = TvServer::AudioRate / 50; // 20 ms
++} // namespace
++
++void TvServer::SubmitAudio(int port, const int16_t* samples, size_t frames, uint32_t rate) {
++    if (viewers.load() == 0 || rate < 8000 || frames == 0) {
++        return;
++    }
++    std::scoped_lock lock{audio_mutex};
++    AudioPort& out = audio_ports[port];
++    // Linear resampling to AudioRate, carried over from one call to the next: positions count
++    // along the last frame of the call before (0) and this call's frames (1 to `frames`).
++    const double step = double(rate) / AudioRate;
++    const auto at = [&](size_t index, int channel) -> double {
++        return index == 0 ? out.last[channel] : samples[(index - 1) * 2 + channel];
++    };
++    double position = out.phase;
++    while (position < double(frames)) {
++        const size_t index = static_cast<size_t>(position);
++        const double t = position - double(index);
++        for (int c = 0; c < 2; ++c) {
++            const double a = at(index, c);
++            const double b = at(index + 1, c);
++            out.samples.push_back(static_cast<int16_t>(std::lround(a + (b - a) * t)));
++        }
++        position += step;
++    }
++    out.phase = position - double(frames);
++    out.last[0] = samples[(frames - 1) * 2];
++    out.last[1] = samples[(frames - 1) * 2 + 1];
++    while (out.samples.size() > AudioMostFrames * 2) {
++        out.samples.pop_front();
++    }
++}
++
++void TvServer::EndAudio(int port) {
++    std::scoped_lock lock{audio_mutex};
++    audio_ports.erase(port);
++}
++
++void TvServer::AudioLoop() {
++    std::map<int, bool> playing;
++    std::vector<int32_t> mix(AudioChunkFrames * 2);
++    std::vector<uint8_t> message;
++    const auto start = std::chrono::steady_clock::now();
++    auto next = start;
++    while (running) {
++        next += std::chrono::milliseconds{20};
++        const auto now = std::chrono::steady_clock::now();
++        if (next < now - std::chrono::milliseconds{100}) {
++            next = now; // (Asleep for a while: no catching up.)
++        }
++        std::this_thread::sleep_until(next);
++        if (viewers.load() == 0) {
++            std::scoped_lock lock{audio_mutex};
++            audio_ports.clear();
++            playing.clear();
++            continue;
++        }
++        std::fill(mix.begin(), mix.end(), 0);
++        bool any = false;
++        {
++            std::scoped_lock lock{audio_mutex};
++            for (auto& [port, in] : audio_ports) {
++                bool& on = playing[port];
++                if (!on && in.samples.size() >= AudioStartFrames * 2) {
++                    on = true;
++                }
++                if (!on) {
++                    continue;
++                }
++                const size_t take = std::min(in.samples.size(), mix.size());
++                for (size_t i = 0; i < take; ++i) {
++                    mix[i] += in.samples.front();
++                    in.samples.pop_front();
++                }
++                any = any || take > 0;
++                if (take < mix.size()) {
++                    on = false; // Ran dry: it waits for a little again.
++                }
++            }
++        }
++        if (!any) {
++            continue;
++        }
++        const uint64_t time_us = static_cast<uint64_t>(
++            std::chrono::duration_cast<std::chrono::microseconds>(next - start).count());
++        message.clear();
++        message.push_back(0x03);
++        for (int i = 7; i >= 0; --i) {
++            message.push_back(static_cast<uint8_t>(time_us >> (i * 8)));
++        }
++        for (const int32_t sample : mix) {
++            const int16_t value = static_cast<int16_t>(std::clamp(sample, -32768, 32767));
++            message.push_back(static_cast<uint8_t>(value));
++            message.push_back(static_cast<uint8_t>(uint16_t(value) >> 8));
++        }
++        Broadcast(WsFrame(0x2, message.data(), message.size()), false);
++    }
++}
++
++void TvServer::Broadcast(const std::vector<uint8_t>& frame, bool video) {
++    // A video frame tells whether it is a key frame in its third byte (after the WebSocket
++    // header of 2 or 4 bytes and the message type).
++    bool key = false;
++    if (video) {
++        const size_t header = frame[1] == 126 ? 4 : frame[1] == 127 ? 10 : 2;
++        key = frame.size() > header + 1 && (frame[header + 1] & 1) != 0;
++    }
++    std::scoped_lock lock{clients_mutex};
++    for (auto& client : clients) {
++        if (!client->websocket || !client->alive) {
++            continue;
++        }
++        std::scoped_lock client_lock{client->mutex};
++        if (video) {
++            // Never let a slow client fall behind: what it cannot take in time is dropped up to
++            // the next key frame, and one is asked for.
++            // What has waited half a second to be sent is late: the client skips to the next
++            // key frame (a key frame is large: going by bytes alone dropped every one, and the
++            // picture froze), and the stream gets lighter.
++            const auto now = std::chrono::steady_clock::now();
++            const bool late = !client->video_times.empty() &&
++                              now - client->video_times.front() > std::chrono::milliseconds{500};
++            if (!client->waiting_key && (late || client->queued_video > 3'000'000)) {
++                client->waiting_key = true;
++                key_wanted = true;
++                congested = true;
++                LOGI("tv: %s falls behind: pictures dropped up to the next key frame",
++                     client->address.c_str());
++            }
++            if (client->waiting_key) {
++                if (!key) {
++                    continue;
++                }
++                client->waiting_key = false;
++            }
++            client->queued_video += frame.size();
++            client->video_times.push_back(now);
++        }
++        client->queue.push_back(frame);
++        client->cv.notify_one();
++    }
++}
++
++// --- connections ---------------------------------------------------------------------------
++
++void TvServer::AcceptLoop() {
++    while (running) {
++        pollfd poll_fd{.fd = listen_fd, .events = POLLIN, .revents = 0};
++        if (::poll(&poll_fd, 1, 250) <= 0) {
++            continue;
++        }
++        sockaddr_in peer{};
++        socklen_t length = sizeof(peer);
++        const int fd = ::accept4(listen_fd, reinterpret_cast<sockaddr*>(&peer), &length,
++                                 SOCK_CLOEXEC);
++        if (fd < 0) {
++            continue;
++        }
++        const int one = 1;
++        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++        // A small send buffer: what the Wi-Fi cannot take in time waits here, where it is
++        // counted and dropped (Broadcast), not unseen in the system's buffer for seconds.
++        const int send_buffer = 192 * 1024;
++        ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer));
++        auto client = std::make_shared<Client>();
++        client->fd = fd;
++        char text[INET_ADDRSTRLEN]{};
++        ::inet_ntop(AF_INET, &peer.sin_addr, text, sizeof(text));
++        client->address = text;
++        {
++            std::scoped_lock lock{clients_mutex};
++            client->id = next_client_id++;
++            clients.push_back(client);
++        }
++        std::thread{[this, client] { ServeClient(client); }}.detach();
++    }
++}
++
++void TvServer::ServeClient(std::shared_ptr<Client> client) {
++    const int fd = client->fd;
++    std::string request;
++    char buffer[4096];
++    // The HTTP request, up to its blank line.
++    while (request.find("\r\n\r\n") == std::string::npos && request.size() < 16384) {
++        pollfd poll_fd{.fd = fd, .events = POLLIN, .revents = 0};
++        if (::poll(&poll_fd, 1, 5000) <= 0) {
++            break;
++        }
++        const ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
++        if (count <= 0) {
++            break;
++        }
++        request.append(buffer, static_cast<size_t>(count));
++    }
++    const size_t header_end = request.find("\r\n\r\n");
++    std::vector<uint8_t> pending;
++    if (header_end != std::string::npos) {
++        pending.assign(request.begin() + static_cast<long>(header_end + 4), request.end());
++        request.resize(header_end + 4);
++    }
++    if (header_end == std::string::npos || !HandleHttp(*client, request)) {
++        client->alive = false;
++    }
++
++    if (client->alive && client->websocket) {
++        ++viewers;
++        key_wanted = true;
++        LOGI("tv: %s watches (%zu watching)", client->address.c_str(), viewers.load());
++        NoteViewers();
++        client->sender = std::thread{[client] {
++            while (client->alive) {
++                std::vector<uint8_t> frame;
++                {
++                    std::unique_lock lock{client->mutex};
++                    client->cv.wait_for(lock, std::chrono::milliseconds{500}, [&] {
++                        return !client->queue.empty() || !client->alive;
++                    });
++                    if (client->queue.empty()) {
++                        continue;
++                    }
++                    frame = std::move(client->queue.front());
++                    client->queue.pop_front();
++                    if (!frame.empty() && (frame[0] & 0x0f) == 0x2) {
++                        const size_t header = frame[1] == 126 ? 4 : frame[1] == 127 ? 10 : 2;
++                        if (frame.size() > header && frame[header] == 0x02) {
++                            client->queued_video -= std::min(client->queued_video, frame.size());
++                            if (!client->video_times.empty()) {
++                                client->video_times.pop_front();
++                            }
++                        }
++                    }
++                }
++                if (!SendAll(client->fd, frame.data(), frame.size())) {
++                    client->alive = false;
++                }
++            }
++        }};
++        // Where the stream already runs, the client learns its size at once.
++        {
++            std::scoped_lock lock{config_mutex};
++            if (stream_width != 0) {
++                const uint8_t hello[7] = {0x01,
++                                          static_cast<uint8_t>(stream_width >> 8),
++                                          static_cast<uint8_t>(stream_width),
++                                          static_cast<uint8_t>(stream_height >> 8),
++                                          static_cast<uint8_t>(stream_height),
++                                          0,
++                                          30};
++                auto frame = WsFrame(0x2, hello, sizeof(hello));
++                std::scoped_lock client_lock{client->mutex};
++                client->queue.push_back(std::move(frame));
++                client->cv.notify_one();
++            }
++        }
++        {
++            // Who the client is, so that it knows its own gamepads in the list of players.
++            // (Its place comes once it says who it is for good, or with its first gamepad.)
++            client->prefix = "c" + std::to_string(client->id) + ":";
++            SendYou(*client);
++            const std::string json = PlayersJson();
++            std::scoped_lock client_lock{client->mutex};
++            client->queue.push_back(
++                WsFrame(0x1, reinterpret_cast<const uint8_t*>(json.data()), json.size()));
++            client->cv.notify_one();
++        }
++
++        // WebSocket frames from the client.
++        std::vector<uint8_t> data = std::move(pending);
++        std::vector<uint8_t> message;
++        uint8_t message_opcode = 0;
++        while (client->alive && running) {
++            // Parse whatever whole frames there are.
++            while (data.size() >= 2) {
++                const uint8_t opcode = data[0] & 0x0f;
++                const bool fin = (data[0] & 0x80) != 0;
++                const bool masked = (data[1] & 0x80) != 0;
++                uint64_t length = data[1] & 0x7f;
++                size_t offset = 2;
++                if (length == 126) {
++                    if (data.size() < 4) {
++                        break;
++                    }
++                    length = uint64_t{data[2]} << 8 | data[3];
++                    offset = 4;
++                } else if (length == 127) {
++                    if (data.size() < 10) {
++                        break;
++                    }
++                    length = 0;
++                    for (int i = 0; i < 8; ++i) {
++                        length = length << 8 | data[2 + i];
++                    }
++                    offset = 10;
++                }
++                if (length > (1u << 20)) {
++                    client->alive = false;
++                    break;
++                }
++                uint8_t mask[4]{};
++                if (masked) {
++                    if (data.size() < offset + 4) {
++                        break;
++                    }
++                    std::memcpy(mask, data.data() + offset, 4);
++                    offset += 4;
++                }
++                if (data.size() < offset + length) {
++                    break;
++                }
++                std::vector<uint8_t> payload(data.begin() + static_cast<long>(offset),
++                                             data.begin() + static_cast<long>(offset + length));
++                if (masked) {
++                    for (size_t i = 0; i < payload.size(); ++i) {
++                        payload[i] ^= mask[i % 4];
++                    }
++                }
++                data.erase(data.begin(), data.begin() + static_cast<long>(offset + length));
++                if (opcode == 0x8) {
++                    client->alive = false;
++                    break;
++                }
++                if (opcode == 0x9) {
++                    auto pong = WsFrame(0xA, payload.data(), payload.size());
++                    std::scoped_lock lock{client->mutex};
++                    client->queue.push_back(std::move(pong));
++                    client->cv.notify_one();
++                    continue;
++                }
++                if (opcode == 0xA) {
++                    continue;
++                }
++                if (opcode != 0x0) {
++                    message_opcode = opcode;
++                    message.clear();
++                }
++                message.insert(message.end(), payload.begin(), payload.end());
++                if (fin) {
++                    HandleMessage(*client, message.data(), message.size(), message_opcode == 0x1);
++                    message.clear();
++                }
++            }
++            if (!client->alive) {
++                break;
++            }
++            pollfd poll_fd{.fd = fd, .events = POLLIN, .revents = 0};
++            const int ready = ::poll(&poll_fd, 1, 500);
++            if (ready < 0 && errno != EINTR) {
++                break;
++            }
++            if (ready <= 0) {
++                continue;
++            }
++            const ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
++            if (count <= 0) {
++                break;
++            }
++            data.insert(data.end(), buffer, buffer + count);
++        }
++        client->alive = false;
++        client->cv.notify_all();
++        if (client->sender.joinable()) {
++            client->sender.join();
++        }
++        --viewers;
++        LOGI("tv: %s left (%zu watching)", client->address.c_str(), viewers.load());
++        NoteViewers();
++        // Its gamepads leave the game with it.
++        const std::string prefix = client->prefix;
++        std::vector<std::string> gone;
++        {
++            std::scoped_lock lock{players_mutex};
++            for (const auto& [key, controller] : controllers) {
++                if (key.rfind(prefix, 0) == 0) {
++                    gone.push_back(key);
++                }
++            }
++        }
++        for (const auto& key : gone) {
++            RemoveController(key);
++        }
++        {
++            // Its place is free again (what plays there from the headset stays, for whoever
++            // takes the place next, or for it when it comes back).
++            std::scoped_lock lock{players_mutex};
++            ReleaseSeatLocked(prefix);
++        }
++        SendPlayers();
++    }
++
++    ::shutdown(fd, SHUT_RDWR);
++    ::close(fd);
++    std::scoped_lock lock{clients_mutex};
++    clients.erase(std::remove(clients.begin(), clients.end(), client), clients.end());
++}
++
++bool TvServer::HandleHttp(Client& client, const std::string& request) {
++    const size_t line_end = request.find("\r\n");
++    const std::string line = request.substr(0, line_end);
++    std::string lower = request;
++    std::transform(lower.begin(), lower.end(), lower.begin(),
++                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++    const auto header = [&](const std::string& field) -> std::string {
++        const size_t at = lower.find("\r\n" + field + ":");
++        if (at == std::string::npos) {
++            return {};
++        }
++        size_t begin = at + field.size() + 3;
++        const size_t end = request.find("\r\n", begin);
++        while (begin < end && request[begin] == ' ') {
++            ++begin;
++        }
++        return request.substr(begin, end - begin);
++    };
++
++    const auto reply = [&](const std::string& status, const std::string& type,
++                           const std::string& body) {
++        const std::string head = "HTTP/1.1 " + status + "\r\nContent-Type: " + type +
++                                 "\r\nContent-Length: " + std::to_string(body.size()) +
++                                 "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
++        SendAll(client.fd, reinterpret_cast<const uint8_t*>(head.data()), head.size());
++        SendAll(client.fd, reinterpret_cast<const uint8_t*>(body.data()), body.size());
++    };
++
++    if (line.rfind("GET /ws", 0) == 0 && !header("sec-websocket-key").empty()) {
++        const std::string key = header("sec-websocket-key");
++        const auto digest = Sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
++        const std::string response =
++            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
++            "Sec-WebSocket-Accept: " +
++            Base64(digest.data(), digest.size()) + "\r\n\r\n";
++        if (!SendAll(client.fd, reinterpret_cast<const uint8_t*>(response.data()),
++                     response.size())) {
++            return false;
++        }
++        client.websocket = true;
++        return true;
++    }
++    if (line.rfind("GET / ", 0) == 0 || line.rfind("GET /index.html", 0) == 0 ||
++        line.rfind("GET /?", 0) == 0) {
++        std::string body;
++        {
++            std::scoped_lock lock{page_mutex};
++            body = page.empty() ? "<!DOCTYPE html><title>PlayRoom VR TV</title>No page." : page;
++        }
++        reply("200 OK", "text/html; charset=utf-8", body);
++        return false;
++    }
++    if (line.rfind("GET /players", 0) == 0) {
++        reply("200 OK", "application/json", PlayersJson());
++        return false;
++    }
++    reply("404 Not Found", "text/plain", "not here\n");
++    return false;
++}
++
++void TvServer::HandleMessage(Client& client, const uint8_t* data, size_t size, bool text) {
++    if (text || size == 0) {
++        return;
++    }
++    const std::string prefix = client.prefix;
++    switch (data[0]) {
++    case 0x10: {
++        if (size < 2) {
++            return;
++        }
++        const size_t count = data[1];
++        size_t offset = 2;
++        bool roster_changed = false;
++        bool seated = false;
++        {
++            std::scoped_lock lock{players_mutex};
++            if (count > 0 && SeatOfLocked(prefix) < 0) {
++                seated = ClaimSeatLocked(prefix, client.address, -1) >= 0;
++            }
++            for (size_t i = 0; i < count && offset + 11 <= size; ++i, offset += 11) {
++                const uint8_t id = data[offset];
++                PadState pad;
++                pad.buttons = uint32_t{data[offset + 1]} | uint32_t{data[offset + 2]} << 8 |
++                              uint32_t{data[offset + 3]} << 16 | uint32_t{data[offset + 4]} << 24;
++                pad.left_x = data[offset + 5];
++                pad.left_y = data[offset + 6];
++                pad.right_x = data[offset + 7];
++                pad.right_y = data[offset + 8];
++                pad.left_trigger = data[offset + 9];
++                pad.right_trigger = data[offset + 10];
++                const std::string key = prefix + std::to_string(id);
++                auto [it, added] = controllers.try_emplace(key);
++                auto& controller = it->second;
++                if (added) {
++                    controller.key = key;
++                    controller.remote = true;
++                    const auto name_it = client.pad_names.find(id);
++                    controller.name = name_it != client.pad_names.end()
++                                          ? name_it->second
++                                          : "Gamepad " + std::to_string(id + 1);
++                    controller.device =
++                        client.device.empty() ? client.address : client.device;
++                    controller.player = PlaceLocked(key, false, SeatOfLocked(prefix));
++                    roster_changed = true;
++                    LOGI("tv: %s joins as player %d", controller.name.c_str(),
++                         controller.player + 1);
++                }
++                controller.pad = pad;
++                controller.seen = std::chrono::steady_clock::now();
++            }
++            RouteLocked();
++        }
++        if (seated) {
++            SendYou(client);
++        }
++        if (roster_changed || seated) {
++            SendPlayers();
++        }
++        break;
++    }
++    case 0x11: {
++        if (size < 3 || size < size_t{2} + data[1] + 1) {
++            return;
++        }
++        const std::string key(reinterpret_cast<const char*>(data + 2), data[1]);
++        const int player = static_cast<int8_t>(data[2 + data[1]]);
++        // A client only changes its own place: it puts a free controller there (one paired
++        // to the headset, or one of its own), or takes the one there out.
++        bool allowed = false;
++        {
++            std::scoped_lock lock{players_mutex};
++            const int seat = SeatOfLocked(prefix);
++            const auto it = controllers.find(key);
++            const bool own = !prefix.empty() && key.rfind(prefix, 0) == 0;
++            const bool local = key.rfind("quest:", 0) == 0;
++            if (it != controllers.end() && seat >= 1) {
++                if (player < 0) {
++                    allowed = it->second.player == seat;
++                } else {
++                    allowed = player == seat && it->second.player < 0 && (own || local);
++                }
++            }
++            if (allowed) {
++                if (player >= 0) {
++                    for (auto& [other_key, other] : controllers) {
++                        if (other.player == player) {
++                            other.player = -1;
++                            locks[other_key] = -1;
++                        }
++                    }
++                }
++                it->second.player = player;
++                locks[key] = player;
++                SaveStateLocked();
++                RouteLocked();
++                LOGI("tv: %s plays as %d", key.c_str(), player + 1);
++            }
++        }
++        if (!allowed) {
++            LOGI("tv: %s may not put %s in player %d's place", client.address.c_str(),
++                 key.c_str(), player + 1);
++        }
++        SendPlayers();
++        break;
++    }
++    case 0x12: {
++        if (size < 3 || size < size_t{3} + data[2]) {
++            return;
++        }
++        const uint8_t id = data[1];
++        std::string pad_name(reinterpret_cast<const char*>(data + 3), data[2]);
++        client.pad_names[id] = pad_name;
++        bool renamed = false;
++        {
++            std::scoped_lock lock{players_mutex};
++            auto it = controllers.find(prefix + std::to_string(id));
++            if (it != controllers.end()) {
++                it->second.name = pad_name;
++                renamed = true;
++            }
++        }
++        if (renamed) {
++            SendPlayers();
++        }
++        break;
++    }
++    case 0x13:
++        key_wanted = true;
++        break;
++    case 0x14: {
++        // Who the client is for good: its gamepads keep the places they were locked to.
++        if (size < 2 || size < size_t{3} + data[1]) {
++            return;
++        }
++        std::string id(reinterpret_cast<const char*>(data + 2), data[1]);
++        const size_t name_at = 2 + data[1];
++        std::string device_name;
++        if (size > name_at && size >= name_at + 1 + data[name_at]) {
++            device_name.assign(reinterpret_cast<const char*>(data + name_at + 1), data[name_at]);
++        }
++        id.erase(std::remove_if(id.begin(), id.end(),
++                                [](char c) { return !std::isalnum(static_cast<unsigned char>(c)) &&
++                                                    c != '-'; }),
++                 id.end());
++        if (id.empty() || id.size() > 64) {
++            return;
++        }
++        std::vector<std::string> old_keys;
++        {
++            std::scoped_lock lock{players_mutex};
++            for (const auto& [key, controller] : controllers) {
++                if (key.rfind(client.prefix, 0) == 0) {
++                    old_keys.push_back(key);
++                }
++            }
++        }
++        for (const auto& key : old_keys) {
++            RemoveController(key);
++        }
++        const std::string new_prefix = "d" + id + ":";
++        client.device = device_name.empty() ? client.address : device_name;
++        int seat;
++        {
++            std::scoped_lock lock{players_mutex};
++            const int had = SeatOfLocked(client.prefix);
++            ReleaseSeatLocked(client.prefix);
++            // (The same device connected twice keeps one place.)
++            seat = SeatOfLocked(new_prefix);
++            client.prefix = new_prefix;
++            if (seat < 0) {
++                seat = ClaimSeatLocked(new_prefix, client.device, had);
++            }
++        }
++        LOGI("tv: %s is %s, player %d", client.address.c_str(), client.device.c_str(), seat + 1);
++        SendYou(client);
++        SendPlayers();
++        break;
++    }
++    case 0x16: {
++        // Another free place.
++        if (size < 2 || data[1] < 1 || data[1] >= Players) {
++            return;
++        }
++        const int target = data[1];
++        bool moved = false;
++        {
++            std::scoped_lock lock{players_mutex};
++            const int seat = SeatOfLocked(prefix);
++            if (seat >= 1 && seat != target && seat_owner[target].empty()) {
++                bool target_has = false;
++                for (const auto& [key, controller] : controllers) {
++                    target_has = target_has || controller.player == target;
++                }
++                for (auto& [key, controller] : controllers) {
++                    if (controller.player == seat && !target_has) {
++                        controller.player = target;
++                        locks[key] = target;
++                    } else if (controller.player == seat) {
++                        controller.player = -1;
++                        locks[key] = -1;
++                    }
++                }
++                seat_owner[target] = prefix;
++                seat_name[target] = seat_name[seat];
++                seat_owner[seat].clear();
++                seat_name[seat].clear();
++                seat_locks[prefix] = target;
++                SaveStateLocked();
++                RouteLocked();
++                moved = true;
++            }
++        }
++        if (moved) {
++            SendYou(client);
++        }
++        SendPlayers();
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++void TvServer::BeaconLoop() {
++    beacon_fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++    if (beacon_fd < 0) {
++        return;
++    }
++    const int one = 1;
++    ::setsockopt(beacon_fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
++    ::setsockopt(beacon_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++    sockaddr_in local{};
++    local.sin_family = AF_INET;
++    local.sin_port = htons(BeaconPort);
++    local.sin_addr.s_addr = htonl(INADDR_ANY);
++    // Companions may also ask ("PLAYROOMVR/1 ?"): the answer goes straight back to them.
++    const bool can_answer =
++        ::bind(beacon_fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0;
++    const std::string beacon = "PLAYROOMVR/1 " + std::to_string(port) + " " + name;
++    sockaddr_in everyone{};
++    everyone.sin_family = AF_INET;
++    everyone.sin_port = htons(BeaconPort);
++    everyone.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++    auto next_beacon = std::chrono::steady_clock::now();
++    while (running) {
++        const auto now = std::chrono::steady_clock::now();
++        if (now >= next_beacon) {
++            ::sendto(beacon_fd, beacon.data(), beacon.size(), 0,
++                     reinterpret_cast<sockaddr*>(&everyone), sizeof(everyone));
++            next_beacon = now + std::chrono::seconds{1};
++        }
++        if (!can_answer) {
++            std::this_thread::sleep_for(std::chrono::milliseconds{250});
++            continue;
++        }
++        pollfd poll_fd{.fd = beacon_fd, .events = POLLIN, .revents = 0};
++        if (::poll(&poll_fd, 1, 250) <= 0) {
++            continue;
++        }
++        char query[128];
++        sockaddr_in from{};
++        socklen_t length = sizeof(from);
++        const ssize_t count = ::recvfrom(beacon_fd, query, sizeof(query), 0,
++                                         reinterpret_cast<sockaddr*>(&from), &length);
++        if (count >= 14 && std::memcmp(query, "PLAYROOMVR/1 ?", 14) == 0) {
++            ::sendto(beacon_fd, beacon.data(), beacon.size(), 0,
++                     reinterpret_cast<sockaddr*>(&from), length);
++        }
++    }
++    ::close(beacon_fd);
++    beacon_fd = -1;
++}
+diff --git a/quest-host/cpp/tv_server.h b/quest-host/cpp/tv_server.h
+new file mode 100644
+index 0000000..ca78de2
+--- /dev/null
++++ b/quest-host/cpp/tv_server.h
+@@ -0,0 +1,231 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++// TV mode: the picture a VR title shows on the TV (its "social screen") goes, H.264 encoded, to
++// companion apps and browsers on the same Wi-Fi, and their gamepads come back as the players in
++// front of the TV.
++//
++// Network (all on the local network, nothing leaves it):
++//   UDP 47913  a beacon every second to the broadcast address, "PLAYROOMVR/1 <port> <name>", so
++//              that companion apps find the headset without typing anything.
++//   TCP 47914  HTTP: "/" is the web companion page, "/ws" a WebSocket that the page and the
++//              Android companion app use alike.
++//
++// WebSocket messages, server to client (binary unless said otherwise):
++//   0x01 u16 width, u16 height, u16 rate             the stream starts (or changes size)
++//   0x02 u8 flags (1 = key frame), u64 time in µs, H.264 Annex B access unit
++//   0x03 u64 time in µs, 20 ms of the game's sound: 16-bit little-endian stereo at 24 kHz
++//   text {"type":"players",...}                      who plays as which player (see PlayersJson)
++// client to server:
++//   0x10 u8 count, then per gamepad: u8 id, u32 buttons (PS4 bit layout), u8 lx, ly, rx, ry,
++//        l2, r2                                       the client's gamepads, 60 times a second
++//   0x11 u8 key length, key, s8 player (0-3, -1 none) put a controller in a player's place
++//   0x12 u8 id, u8 name length, name                 what a client gamepad is called
++//   0x13                                              ask for a key frame now
++//   0x14 u8 id length, id, u8 name length, name      who the client is for good (an id it
++//                                                     keeps) and what the device is called:
++//                                                     it keeps its player place
++//   0x16 u8 player                                    move to another free player place
++//
++// Places: player 1 is the headset player's. Each client has one of players 2-4 (its place,
++// the first free one when it connects, or the one it had before) and picks the controller
++// that plays there: a free one paired to the headset, or one of its own. A client never
++// changes another client's place. Text "you" messages say which place the client has.
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <functional>
++#include <deque>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "pad_state.h"
++
++/// Turns NV12 pictures into H.264 access units (Annex B).
++class TvEncoder {
++public:
++    struct Unit {
++        std::vector<uint8_t> data;
++        bool key{};
++        bool config{}; ///< parameter sets only (SPS/PPS), to go before the next key frame
++        int64_t time_us{};
++    };
++    virtual ~TvEncoder() = default;
++    /// Sets the encoder up for pictures of this size. False if that is not possible.
++    virtual bool Start(uint32_t width, uint32_t height, uint32_t rate, uint32_t bitrate) = 0;
++    virtual void Stop() = 0;
++    /// Hands over one NV12 picture (`width` bytes a row). Returns false when the encoder has no
++    /// room for it right now (the picture is then dropped).
++    virtual bool Encode(const uint8_t* nv12, int64_t time_us) = 0;
++    /// Whatever came out since the last call, in order.
++    virtual void Drain(std::vector<Unit>& out) = 0;
++    /// The next picture is to be a key frame.
++    virtual void RequestKeyFrame() = 0;
++    /// Bits a second from here on (what the Wi-Fi manages).
++    virtual void SetBitrate(uint32_t) {}
++
++    /// The encoder of the platform (MediaCodec on Android).
++    static std::unique_ptr<TvEncoder> Create();
++};
++
++class TvServer {
++public:
++    static constexpr uint16_t BeaconPort = 47913;
++    static constexpr uint16_t HttpPort = 47914;
++    static constexpr int Players = 4;
++
++    TvServer();
++    ~TvServer();
++
++    /// Starts listening. `name` is what companions show for this headset.
++    bool Start(const std::string& name, uint16_t port = HttpPort);
++    void Stop();
++
++    /// The page served at "/".
++    void SetWebPage(std::string html);
++
++    /// Whether anybody watches: the emulator only captures the TV picture then.
++    bool Wanted() const {
++        return viewers.load() > 0;
++    }
++    size_t Viewers() const {
++        return viewers.load();
++    }
++
++    /// Called (on a server thread) whenever somebody starts or stops watching.
++    void SetViewersChanged(std::function<void(size_t viewers)> callback);
++
++    /// A TV picture from the emulator (NV12). Copied; encoded on the server's own thread.
++    void SubmitPicture(const uint8_t* nv12, uint32_t width, uint32_t height);
++
++    /// The game's sound for the TV: what one of its audio ports (any number, told apart by
++    /// `port`) plays, 16-bit stereo at `rate`. Mixed and sent to every viewer as 24 kHz stereo
++    /// (message 0x03: u64 microseconds, then the samples). Cheap when nobody watches.
++    void SubmitAudio(int port, const int16_t* samples, size_t frames, uint32_t rate);
++    /// The port is closed.
++    void EndAudio(int port);
++    static constexpr uint32_t AudioRate = 24000;
++
++    // --- players ------------------------------------------------------------------------------
++
++    /// A controller here (the headset player's, or a gamepad paired to the headset) says what
++    /// it does. `key` names it for good ("headset", "quest:<id>"); new ones get the first free
++    /// player, the headset player's controller player 1.
++    void SetLocalController(const std::string& key, const std::string& name, const PadState& pad,
++                            const std::string& device = "Quest");
++    void RemoveController(const std::string& key);
++    /// Puts a controller in a player's place (0-3), or takes it out of the game (-1). Whoever
++    /// had that place gets the controller's old one.
++    void Assign(const std::string& key, int player);
++
++    /// Called whenever what a player presses changes: player 0-3, the state, and whether any
++    /// controller plays as that player.
++    using PadSink = std::function<void(int player, const PadState& pad, bool present)>;
++    void SetPadSink(PadSink sink);
++
++    /// What the headset player plays with, chosen before the game starts (only shown to the
++    /// companions): 0 the gamepad, 1 the headset's controllers, 2 either.
++    enum VrControls { VrGamepad = 0, VrTouch = 1, VrEither = 2 };
++    void ShowVrControls(int controls);
++
++    /// Where the players' places (each controller locked to the player it was put in) and the
++    /// headset player's controls are kept between runs. Read at once.
++    void SetStateFile(const std::string& path);
++
++    /// Who plays as whom, for the web page, the apps and the headset's own menu.
++    std::string PlayersJson();
++
++private:
++    struct Client;
++    struct Controller {
++        std::string key;
++        std::string name;
++        std::string device;
++        int player{-1};
++        PadState pad;
++        bool remote{};
++        std::chrono::steady_clock::time_point seen;
++    };
++
++    void AcceptLoop();
++    void BeaconLoop();
++    void EncodeLoop();
++    void AudioLoop();
++    void ServeClient(std::shared_ptr<Client> client);
++    bool HandleHttp(Client& client, const std::string& request);
++    void HandleMessage(Client& client, const uint8_t* data, size_t size, bool text);
++    void Broadcast(const std::vector<uint8_t>& frame, bool video);
++    void SendPlayers();
++    void RouteLocked();
++    int PlaceLocked(const std::string& key, bool headset, int seat);
++    int SeatOfLocked(const std::string& prefix) const;
++    int ClaimSeatLocked(const std::string& prefix, const std::string& device, int preferred);
++    void ReleaseSeatLocked(const std::string& prefix);
++    void SendYou(Client& client);
++    void SaveStateLocked();
++    void ExpireRemote();
++
++    std::atomic<bool> running{};
++    std::atomic<size_t> viewers{};
++    int listen_fd{-1};
++    int beacon_fd{-1};
++    uint16_t port{HttpPort};
++    std::string name;
++    std::thread accept_thread;
++    std::thread beacon_thread;
++    std::thread encode_thread;
++    std::thread audio_thread;
++    struct AudioPort {
++        std::deque<int16_t> samples; ///< stereo, at AudioRate
++        double phase{};              ///< where resampling stands between two input frames
++        int16_t last[2]{};
++    };
++    std::mutex audio_mutex;
++    std::map<int, AudioPort> audio_ports;
++
++    std::mutex page_mutex;
++    std::string page;
++
++    std::mutex clients_mutex;
++    std::vector<std::shared_ptr<Client>> clients;
++    uint32_t next_client_id{1};
++
++    // The newest picture, waiting for the encoder.
++    std::mutex picture_mutex;
++    std::vector<uint8_t> picture;
++    uint32_t picture_width{};
++    uint32_t picture_height{};
++    bool picture_new{};
++    std::atomic<bool> key_wanted{};
++    /// A client had pictures dropped because the Wi-Fi did not take them in time: the stream
++    /// is to get lighter.
++    std::atomic<bool> congested{};
++    std::mutex config_mutex;
++    std::vector<uint8_t> config; ///< parameter sets of the stream, for clients that join late
++    uint32_t stream_width{};
++    uint32_t stream_height{};
++
++    std::mutex players_mutex;
++    std::map<std::string, Controller> controllers;
++    std::array<PadState, Players> sent_pads{};
++    std::array<bool, Players> sent_present{};
++    /// The player each controller that ever played here is locked to (-1: not playing).
++    std::map<std::string, int> locks;
++    /// Which client has each player's place (its key prefix; player 1's is the headset's),
++    /// what that client is called, and the place each client had last.
++    std::array<std::string, Players> seat_owner{"headset"};
++    std::array<std::string, Players> seat_name{"VR player"};
++    std::map<std::string, int> seat_locks;
++    int vr_controls{VrGamepad};
++    std::string state_path;
++    PadSink sink;
++    std::mutex viewers_mutex;
++    std::function<void(size_t)> viewers_changed;
++    void NoteViewers();
++};
+diff --git a/quest-host/cpp/xr_host.cpp b/quest-host/cpp/xr_host.cpp
+index 68176ff..32f0301 100644
+--- a/quest-host/cpp/xr_host.cpp
++++ b/quest-host/cpp/xr_host.cpp
+@@ -174,6 +174,11 @@ private:
+             enable_if_present(XR_FB_SWAPCHAIN_UPDATE_STATE_OPENGL_ES_EXTENSION_NAME);
+         has_hand_tracking =
+             options.track_hands && enable_if_present(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
++        // Hands stay tracked while the headset's own controllers are switched on (Meta's
++        // "multimodal"): the hands around a gamepad place it even while somebody else plays
++        // with the Touch controllers.
++        has_simultaneous = has_hand_tracking &&
++                           enable_if_present(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME);
+         has_layer_resolution =
+             options.dynamic_resolution &&
+             enable_if_present(XR_META_RECOMMENDED_LAYER_RESOLUTION_EXTENSION_NAME);
+@@ -203,13 +208,27 @@ private:
+         }
+         XrSystemHandTrackingPropertiesEXT hand_properties{
+             XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
++        XrSystemSimultaneousHandsAndControllersPropertiesMETA simultaneous_properties{
++            XR_TYPE_SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META};
+         XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
+         if (has_hand_tracking) {
+             system_properties.next = &hand_properties;
++            if (has_simultaneous) {
++                hand_properties.next = &simultaneous_properties;
++            }
+         }
+         xrGetSystemProperties(instance, system, &system_properties);
+         max_swapchain_width = system_properties.graphicsProperties.maxSwapchainImageWidth;
+         has_hand_tracking = has_hand_tracking && hand_properties.supportsHandTracking == XR_TRUE;
++        has_simultaneous =
++            has_hand_tracking && has_simultaneous &&
++            simultaneous_properties.supportsSimultaneousHandsAndControllers == XR_TRUE;
++        if (has_simultaneous) {
++            resume_simultaneous = GetFunction<PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA>(
++                instance, "xrResumeSimultaneousHandsAndControllersTrackingMETA");
++        }
++        LOGI("hands and controllers tracked at once: %s",
++             has_simultaneous && resume_simultaneous ? "offered" : "not offered");
+         LOGI("OpenXR system: %s, max swapchain %ux%u, hand tracking %d, layer filters %d (left "
+              "to the system %d), cubic sampling %d, recommended layer size %d",
+              system_properties.systemName, max_swapchain_width,
+@@ -774,6 +793,13 @@ private:
+     }
+ 
+     void ApplySessionSettings() {
++        if (resume_simultaneous && session != XR_NULL_HANDLE) {
++            XrSimultaneousHandsAndControllersTrackingResumeInfoMETA resume{
++                XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_RESUME_INFO_META};
++            const XrResult result = resume_simultaneous(session, &resume);
++            LOGI("hands and controllers tracked at once: %s",
++                 XR_SUCCEEDED(result) ? "on" : "refused");
++        }
+         if (has_refresh_rate) {
+             const auto enumerate = GetFunction<PFN_xrEnumerateDisplayRefreshRatesFB>(
+                 instance, "xrEnumerateDisplayRefreshRatesFB");
+@@ -1936,6 +1962,8 @@ private:
+     bool has_layer_settings{};
+     bool has_auto_filter{};
+     bool has_hand_tracking{};
++    bool has_simultaneous{};
++    PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA resume_simultaneous{};
+     bool has_layer_resolution{};
+     bool has_metrics{};
+     bool has_time_conversion{};
+diff --git a/quest-host/java/com/astrobotquest/vrhost/MainActivity.java b/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
+index c745551..b1d5039 100644
+--- a/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
++++ b/quest-host/java/com/astrobotquest/vrhost/MainActivity.java
+@@ -139,6 +139,48 @@ public class MainActivity extends Activity
+      * touchpad: it has a touchpad of its own, and needs no buttons to stand in for one.
+      */
+     private native void nativeSetGamepad(boolean connected, boolean touchpad);
++    private native void nativeSetVrControls(int controls, String gamepadName);
++
++    // TV mode: the game's TV picture for the PlayRoom VR TV app and browsers on the Wi-Fi, and
++    // the gamepads of the players in front of the TV.
++    private native boolean nativeStartTv(String name, String page, String state);
++    private native int nativeTvViewers();
++    private native String nativeTvPlayers();
++    private native void nativeTvPad(String device, String name, int buttons, float leftX, float leftY,
++            float rightX, float rightY, float leftTrigger, float rightTrigger);
++    private native void nativeTvPadGone(String device);
++
++    /** What a gamepad of one of the TV players does: one that is not the headset player's. */
++    private static final class TvPad {
++        final int id;
++        /** Names the gamepad for good (InputDevice's descriptor): it keeps its player's place. */
++        final String key;
++        final String name;
++        int keys, hat;
++        float leftX, leftY, rightX, rightY, leftTrigger, rightTrigger;
++        boolean analogTriggers;
++        int rightXAxis = MotionEvent.AXIS_Z, rightYAxis = MotionEvent.AXIS_RZ;
++
++        TvPad(InputDevice device) {
++            id = device.getId();
++            String descriptor = device.getDescriptor();
++            key = descriptor != null && !descriptor.isEmpty()
++                    ? descriptor.substring(0, Math.min(40, descriptor.length()))
++                    : Integer.toString(id);
++            name = device.getName();
++            analogTriggers = hasAxis(device, MotionEvent.AXIS_LTRIGGER)
++                    || hasAxis(device, MotionEvent.AXIS_BRAKE);
++            if (!(hasAxis(device, MotionEvent.AXIS_Z) && hasAxis(device, MotionEvent.AXIS_RZ))
++                    && hasAxis(device, MotionEvent.AXIS_RX) && hasAxis(device, MotionEvent.AXIS_RY)) {
++                rightXAxis = MotionEvent.AXIS_RX;
++                rightYAxis = MotionEvent.AXIS_RY;
++            }
++        }
++    }
++
++    private final java.util.HashMap<Integer, TvPad> tvPads = new java.util.HashMap<>();
++    private boolean tvEnabled = true;
++    private boolean tvStarted;
+ 
+     /** How often OPTIONS was pressed in the game so far, on whichever controller. */
+     private native int nativeOptionsPresses();
+@@ -295,7 +337,11 @@ public class MainActivity extends Activity
+      * enlargement, refresh rate.
+      */
+     private int menuRow;
+-    private static final int MENU_ROWS = 5;
++    private static final int MENU_ROWS = 6;
++    /** What the headset player plays with, for the whole session: 0 a gamepad, 1 Touch. */
++    private int controllerChoice;
++    /** The game runs and the headset player plays with Touch: every gamepad is a TV player's. */
++    private boolean touchLocked;
+     private long nextRowMoveAt;
+     private long nextOwnRowMoveAt;
+     /** The card that says which buttons do the touchpad's gestures: shown until then. */
+@@ -372,6 +418,7 @@ public class MainActivity extends Activity
+             foveation = Math.max(0, Math.min(FOVEATION_MAX,
+                     getPreferences(MODE_PRIVATE).getInt("foveation", foveation)));
+             upscaleFsr = getPreferences(MODE_PRIVATE).getBoolean("fsr", upscaleFsr);
++            controllerChoice = getPreferences(MODE_PRIVATE).getInt("controller", 0) == 1 ? 1 : 0;
+             refreshRate = getPreferences(MODE_PRIVATE).getInt("refresh", REFRESH_DEFAULT)
+                     == REFRESH_FASTER ? REFRESH_FASTER : REFRESH_DEFAULT;
+         }
+@@ -384,6 +431,9 @@ public class MainActivity extends Activity
+         InputManager inputManager = getSystemService(InputManager.class);
+         inputManager.registerInputDeviceListener(this, handler);
+         findGamepad();
++        if (tvEnabled && !dryRun) {
++            startTv();
++        }
+ 
+         if (dryRun) {
+             // Nobody sees the menu in a test: it is drawn for the pictures the test keeps,
+@@ -682,6 +732,10 @@ public class MainActivity extends Activity
+                     case "rumble":
+                         rumble = !value.equals("0");
+                         break;
++                    case "tv":
++                        // TV mode (the TV picture and players on the Wi-Fi): on unless tv=0.
++                        tvEnabled = !value.equals("0");
++                        break;
+                     case "stats":
+                         showStats = !value.equals("0");
+                         break;
+@@ -746,16 +800,19 @@ public class MainActivity extends Activity
+         // confirming the menu is not, until it is let go.
+         nativeSetPlaying(true);
+         nativeSetFieldOfView(fieldOfView);
++        nativeSetVrControls(controllerChoice, gamepad != null ? gamepad.getName() : "");
++        touchLocked = controllerChoice == 1;
+         if (!dryRun) {
+             getPreferences(MODE_PRIVATE).edit().putInt("fov", fieldOfView)
+                     .putInt("detail", detail).putInt("foveation", foveation)
+-                    .putBoolean("fsr", upscaleFsr)
++                    .putBoolean("fsr", upscaleFsr).putInt("controller", controllerChoice)
+                     .putInt("refresh", Math.round(refreshRate)).apply();
+             logInfo("startup FOV chosen: " + fieldOfView + "%, detail: "
+                     + (detail == DETAIL_CONSOLE ? "as on the console" : "lighter")
+                     + ", foveated rendering: " + FOVEATION_NAMES[foveation]
+                     + ", enlargement: " + (upscaleFsr ? "FSR 1" : "the game's own")
+-                    + ", display refresh rate: " + Math.round(refreshRate) + " Hz");
++                    + ", display refresh rate: " + Math.round(refreshRate) + " Hz"
++                    + ", controller: " + (controllerChoice == 0 ? "gamepad" : "Touch"));
+             if (inputView.hasWindowFocus()) {
+                 inputView.requestPointerCapture();
+             }
+@@ -896,6 +953,12 @@ public class MainActivity extends Activity
+                 // sun's shadow maps a quarter of the size: a few percent more.
+                 env.add("SHADPS4_TITLE_LOD=0.333");
+                 env.add("SHADPS4_TITLE_SHADOW_MAP=1024");
++                // Spot lights' shadow maps no larger than 512 (The PlayRoom VR's minigames),
++                // textures one level of detail coarser, and at most 4x anisotropic filtering:
++                // less of the GPU's memory traffic, at the same resolution.
++                env.add("SHADPS4_TITLE_SPOT_SHADOW_MAP=512");
++                env.add("SHADPS4_TEXTURE_LOD_BIAS=1");
++                env.add("SHADPS4_MAX_ANISO=4");
+             }
+             if (foveation > 0) {
+                 // The edges of each eye's scene shaded in blocks, centred on straight ahead
+@@ -1250,6 +1313,7 @@ public class MainActivity extends Activity
+                         + "a gamepad on (pair it first under Settings > Bluetooth if it never "
+                         + "was).";
+             }
++            status += tvLine();
+         }
+         // On a controller without a touchpad, buttons do what the game wants done on one:
+         // which ones is said over the game whenever OPTIONS is pressed (the game's pause), for
+@@ -1353,7 +1417,8 @@ public class MainActivity extends Activity
+         canvas.drawText("Before you play", 48, 43, paint);
+ 
+         // The line that left and right change is the one with a frame around it.
+-        final float[][] rows = {{52, 172}, {176, 240}, {244, 308}, {312, 376}, {380, 444}};
++        final float[][] rows = {{52, 164}, {166, 222}, {224, 280}, {282, 338}, {340, 396},
++                {398, 454}};
+         paint.setStyle(Paint.Style.STROKE);
+         paint.setStrokeWidth(3);
+         canvas.drawRoundRect(new RectF(24, rows[menuRow][0], 1000, rows[menuRow][1]), 18, 18,
+@@ -1363,11 +1428,11 @@ public class MainActivity extends Activity
+         // The field of view.
+         paint.setColor(Color.WHITE);
+         paint.setTextSize(26);
+-        canvas.drawText("Field of view", 48, 82, paint);
++        canvas.drawText("Field of view", 48, 80, paint);
+         paint.setTextAlign(Paint.Align.RIGHT);
+         canvas.drawText(headsetFov == null ? fieldOfView + "% of your headset's"
+                 : fieldOfView + "%  /  about " + Math.round(horizontalFov(fieldOfView))
+-                        + " degrees per eye", 976, 82, paint);
++                        + " degrees per eye", 976, 80, paint);
+         paint.setTextAlign(Paint.Align.LEFT);
+         paint.setTypeface(Typeface.DEFAULT);
+         paint.setTextSize(20);
+@@ -1377,21 +1442,21 @@ public class MainActivity extends Activity
+             density = gain == 0 ? "All of your headset's view, at the game's own pixel density"
+                     : "A narrower view: about " + gain + "% more pixels per degree at the center";
+         }
+-        canvas.drawText(density, 48, 107, paint);
++        canvas.drawText(density, 48, 104, paint);
+         paint.setColor(Color.rgb(48, 56, 76));
+-        canvas.drawRoundRect(new RectF(120, 120, 904, 132), 6, 6, paint);
++        canvas.drawRoundRect(new RectF(120, 116, 904, 128), 6, 6, paint);
+         float sliderX = 120 + (fieldOfView - FOV_MIN) * 784.0f / (FOV_MAX - FOV_MIN);
+         paint.setColor(Color.rgb(90, 170, 255));
+-        canvas.drawRoundRect(new RectF(120, 120, sliderX, 132), 6, 6, paint);
+-        canvas.drawCircle(sliderX, 126, 11, paint);
++        canvas.drawRoundRect(new RectF(120, 116, sliderX, 128), 6, 6, paint);
++        canvas.drawCircle(sliderX, 122, 11, paint);
+         paint.setColor(Color.LTGRAY);
+         paint.setTextSize(18);
+-        canvas.drawText("50%: sharper", 120, 160, paint);
++        canvas.drawText("50%: sharper", 120, 154, paint);
+         paint.setTextAlign(Paint.Align.RIGHT);
+-        canvas.drawText("100%: all of it", 904, 160, paint);
++        canvas.drawText("100%: all of it", 904, 154, paint);
+         paint.setTextAlign(Paint.Align.CENTER);
+         canvas.drawText(fieldOfView < 100 ? "Soft border  /  Default 85%"
+-                : "No border  /  Default 85%", STATUS_WIDTH / 2.0f, 160, paint);
++                : "No border  /  Default 85%", STATUS_WIDTH / 2.0f, 154, paint);
+ 
+         // How much is drawn further away.
+         drawMenuLine(canvas, paint, rows[1][0], "Detail further away",
+@@ -1425,6 +1490,14 @@ public class MainActivity extends Activity
+                         ? "Each frame shown 4 times: smoother head turns, less GPU time for the game"
+                         : "As vrhost.txt asks");
+ 
++        // What the game is played with, for the whole session.
++        drawMenuLine(canvas, paint, rows[5][0], "Controller",
++                controllerChoice == 0 ? "DualSense / gamepad" : "Quest Touch controllers",
++                controllerChoice == 0
++                        ? "Only the gamepad plays, until the app starts again"
++                                + (gamepad == null ? " (none on yet)" : ": " + gamepad.getName())
++                        : "Only the headset's controllers play, until the app starts again");
++
+         // Whatever the player has in their hands chooses: a gamepad, or the headset's own
+         // controllers.
+         boolean controller = gamepad != null
+@@ -1433,17 +1506,19 @@ public class MainActivity extends Activity
+         paint.setTypeface(Typeface.DEFAULT);
+         paint.setColor(controller ? Color.WHITE : Color.rgb(255, 200, 110));
+         paint.setTextSize(21);
++        paint.setTextAlign(Paint.Align.LEFT);
++        paint.setTextSize(19);
+         canvas.drawText(controller ? "Up / Down: choose a line    Left / Right: change it"
+-                : "Pick up the controllers, or switch a gamepad on, to choose and start",
+-                STATUS_WIDTH / 2.0f, 467, paint);
++                : "Pick up the controllers, or switch a gamepad on", 48, 488, paint);
+ 
++        paint.setTextAlign(Paint.Align.CENTER);
+         paint.setColor(headsetFov != null ? Color.rgb(45, 104, 182) : Color.rgb(48, 56, 76));
+-        canvas.drawRoundRect(new RectF(322, 475, 702, 509), 16, 16, paint);
++        canvas.drawRoundRect(new RectF(640, 466, 1000, 504), 16, 16, paint);
+         paint.setColor(Color.WHITE);
+         paint.setTextSize(25);
+         paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+         canvas.drawText(headsetFov != null ? "X / A or trigger: Play" : "Detecting FOV...",
+-                STATUS_WIDTH / 2.0f, 501, paint);
++                820, 494, paint);
+         publishStatusBitmap(bitmap);
+     }
+ 
+@@ -1477,6 +1552,8 @@ public class MainActivity extends Activity
+             foveation = Math.max(0, Math.min(FOVEATION_MAX, foveation + direction));
+         } else if (menuRow == 3) {
+             upscaleFsr = direction > 0;
++        } else if (menuRow == 5) {
++            controllerChoice = direction < 0 ? 0 : 1;
+         } else {
+             int wanted = direction < 0 || !offersRate(REFRESH_FASTER) ? REFRESH_DEFAULT
+                     : REFRESH_FASTER;
+@@ -1722,6 +1799,10 @@ public class MainActivity extends Activity
+             }
+             return true;
+         }
++        if (isTvPad(event.getDevice())) {
++            tvPadKey(event);
++            return true;
++        }
+         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_MODE) {
+             // The PS button resets the view: where the head is now is where the player sits,
+             // the way they face is straight ahead, and so is the way the controller points
+@@ -1832,6 +1913,13 @@ public class MainActivity extends Activity
+             }
+             return true;
+         }
++        if (isTvPad(event.getDevice())) {
++            if (event.isFromSource(InputDevice.SOURCE_JOYSTICK)
++                    && event.getAction() == MotionEvent.ACTION_MOVE) {
++                tvPadMotion(event);
++            }
++            return true;
++        }
+         if (event.isFromSource(InputDevice.SOURCE_JOYSTICK)
+                 && event.getAction() == MotionEvent.ACTION_MOVE) {
+             learnAxes(event.getDevice());
+@@ -1911,6 +1999,151 @@ public class MainActivity extends Activity
+                 padTouchY);
+     }
+ 
++    // --- TV mode ------------------------------------------------------------------------------------
++
++    private void startTv() {
++        String page = "";
++        try (java.io.InputStream in = getAssets().open("tv/index.html")) {
++            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
++            byte[] buffer = new byte[16384];
++            for (int count; (count = in.read(buffer)) > 0; ) {
++                out.write(buffer, 0, count);
++            }
++            page = new String(out.toByteArray(), StandardCharsets.UTF_8);
++        } catch (IOException e) {
++            logWarning("no TV page", e);
++        }
++        String name = Build.MODEL != null && !Build.MODEL.isEmpty() ? Build.MODEL : "Quest";
++        tvStarted = nativeStartTv(name, page,
++                new File(getExternalFilesDir(null), "tv-players.txt").getAbsolutePath());
++        logInfo("TV mode " + (tvStarted ? "on: " + tvAddress() : "could not start"));
++        if (tvStarted && tvHttps == null) {
++            // For TV browsers that only open https:// addresses (Samsung's, LG's).
++            tvHttps = new TlsProxy(TV_HTTPS_PORT, 47914, getFilesDir(), MainActivity::logInfo);
++            tvHttps.start();
++        }
++    }
++
++    private static final int TV_HTTPS_PORT = 47915;
++    private TlsProxy tvHttps;
++
++    /** Where browsers find TV mode: the headset's Wi-Fi address, or null without one. */
++    private String tvAddress() {
++        try {
++            android.net.ConnectivityManager connectivity =
++                    getSystemService(android.net.ConnectivityManager.class);
++            android.net.LinkProperties link =
++                    connectivity.getLinkProperties(connectivity.getActiveNetwork());
++            if (link != null) {
++                for (android.net.LinkAddress address : link.getLinkAddresses()) {
++                    if (address.getAddress() instanceof java.net.Inet4Address
++                            && !address.getAddress().isLoopbackAddress()) {
++                        return "http://" + address.getAddress().getHostAddress() + ":47914";
++                    }
++                }
++            }
++        } catch (RuntimeException e) {
++            // No network to speak of.
++        }
++        return null;
++    }
++
++    /** What the panel says about TV mode. */
++    private String tvLine() {
++        if (!tvStarted) {
++            return "";
++        }
++        String address = tvAddress();
++        if (address == null) {
++            return "\n\nTV mode: connect the headset to Wi-Fi to show the TV picture on a phone, "
++                    + "tablet or TV.";
++        }
++        int viewers = nativeTvViewers();
++        String secure = address.replace("http://", "https://").replace(":47914",
++                ":" + TV_HTTPS_PORT);
++        return "\n\nTV mode: open the PlayRoom VR TV app on a phone, tablet or TV on this Wi-Fi, or "
++                + "a browser at " + address + " (TV browsers that need https: " + secure
++                + " , then Advanced > Continue)"
++                + (viewers > 0 ? " (" + viewers + " watching)" : "")
++                + ".\nGamepads paired to the headset (and Touch, when you play with a gamepad) can be "
++                + "picked there by the TV players.";
++    }
++
++    /**
++     * A gamepad that is not the headset player's: a TV player's. (One that looks more like the
++     * controller the game was made for takes the headset player's place instead.)
++     */
++    private boolean isTvPad(InputDevice device) {
++        if (!tvStarted || !isGamepad(device)) {
++            return false;
++        }
++        if (touchLocked) {
++            // The headset player plays with Touch until the app starts again: the DualSense too
++            // is free for the players in front of the TV.
++            return !isOwnController(device);
++        }
++        if (gamepad == null || device.getId() == gamepad.getId()) {
++            return false;
++        }
++        if (tvPads.containsKey(device.getId())) {
++            return true;
++        }
++        return rank(device) <= rank(gamepad);
++    }
++
++    private TvPad tvPad(InputDevice device) {
++        TvPad pad = tvPads.get(device.getId());
++        if (pad == null) {
++            pad = new TvPad(device);
++            tvPads.put(device.getId(), pad);
++            logInfo("TV player's gamepad: " + device.getName());
++        }
++        return pad;
++    }
++
++    private void tvPadKey(KeyEvent event) {
++        TvPad pad = tvPad(event.getDevice());
++        int keyCode = event.getKeyCode();
++        if (keyCode == KeyEvent.KEYCODE_BACK) {
++            keyCode = KeyEvent.KEYCODE_BUTTON_SELECT;
++        }
++        int button = buttonFor(keyCode);
++        if (event.getAction() == KeyEvent.ACTION_DOWN) {
++            pad.keys |= button;
++        } else if (event.getAction() == KeyEvent.ACTION_UP) {
++            pad.keys &= ~button;
++        }
++        sendTvPad(pad);
++    }
++
++    private void tvPadMotion(MotionEvent event) {
++        TvPad pad = tvPad(event.getDevice());
++        pad.leftX = axis(event, MotionEvent.AXIS_X);
++        pad.leftY = axis(event, MotionEvent.AXIS_Y);
++        pad.rightX = axis(event, pad.rightXAxis);
++        pad.rightY = axis(event, pad.rightYAxis);
++        pad.leftTrigger = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER),
++                event.getAxisValue(MotionEvent.AXIS_BRAKE));
++        pad.rightTrigger = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
++                event.getAxisValue(MotionEvent.AXIS_GAS));
++        float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
++        float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
++        pad.hat = (hatX < -0.5f ? LEFT : 0) | (hatX > 0.5f ? RIGHT : 0)
++                | (hatY < -0.5f ? UP : 0) | (hatY > 0.5f ? DOWN : 0);
++        sendTvPad(pad);
++    }
++
++    private void sendTvPad(TvPad pad) {
++        float left = pad.leftTrigger, right = pad.rightTrigger;
++        if (!pad.analogTriggers) {
++            left = (pad.keys & L2) != 0 ? 1.0f : 0.0f;
++            right = (pad.keys & R2) != 0 ? 1.0f : 0.0f;
++        }
++        int buttons = pad.keys | pad.hat | (left > 0.12f ? L2 : 0) | (right > 0.12f ? R2 : 0);
++        nativeTvPad(pad.key, pad.name, buttons, pad.leftX, pad.leftY, pad.rightX, pad.rightY, left,
++                right);
++    }
++
+     // --- controller: the device, its motion sensors, rumble and light ----------------------------
+ 
+     /**
+@@ -1920,8 +2153,15 @@ public class MainActivity extends Activity
+      * The native side reads them through the headset's runtime, which has all of that.
+      */
+     private static boolean isOwnController(InputDevice device) {
+-        return device != null && device.getVendorId() == VENDOR_META
+-                && device.supportsSource(InputDevice.SOURCE_GAMEPAD);
++        if (device == null) {
++            return false;
++        }
++        // Some Quests list their controllers with no maker, as "Device 0x<number>".
++        String name = device.getName() != null ? device.getName().toLowerCase(Locale.ROOT) : "";
++        boolean looksOwn = device.getVendorId() == VENDOR_META || name.startsWith("device 0x")
++                || name.contains("oculus") || name.contains("meta quest");
++        return looksOwn && (device.supportsSource(InputDevice.SOURCE_GAMEPAD)
++                || device.supportsSource(InputDevice.SOURCE_JOYSTICK));
+     }
+ 
+     private static boolean isGamepad(InputDevice device) {
+@@ -2200,6 +2440,11 @@ public class MainActivity extends Activity
+ 
+     @Override
+     public void onInputDeviceRemoved(int deviceId) {
++        TvPad gone = tvPads.remove(deviceId);
++        if (gone != null) {
++            logInfo("TV player's gamepad gone");
++            nativeTvPadGone(gone.key);
++        }
+         if (gamepad != null && gamepad.getId() == deviceId) {
+             logInfo("controller gone");
+             detachGamepad();
+diff --git a/quest-host/java/com/astrobotquest/vrhost/TlsProxy.java b/quest-host/java/com/astrobotquest/vrhost/TlsProxy.java
+new file mode 100644
+index 0000000..f104896
+--- /dev/null
++++ b/quest-host/java/com/astrobotquest/vrhost/TlsProxy.java
+@@ -0,0 +1,259 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++package com.astrobotquest.vrhost;
++
++import java.io.ByteArrayOutputStream;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.math.BigInteger;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.file.Files;
++import java.security.KeyFactory;
++import java.security.KeyPair;
++import java.security.KeyPairGenerator;
++import java.security.KeyStore;
++import java.security.PrivateKey;
++import java.security.PublicKey;
++import java.security.SecureRandom;
++import java.security.Signature;
++import java.security.cert.Certificate;
++import java.security.cert.CertificateFactory;
++import java.security.cert.X509Certificate;
++import java.security.spec.PKCS8EncodedKeySpec;
++import java.io.ByteArrayInputStream;
++import javax.net.ssl.KeyManagerFactory;
++import javax.net.ssl.SSLContext;
++import javax.net.ssl.SSLServerSocket;
++import javax.net.ssl.SSLSocket;
++
++/**
++ * TV mode over HTTPS, for TV browsers that only open https:// addresses (Samsung's, LG's): a TLS
++ * port in front of the plain one the native side serves, the page and its WebSocket alike. The
++ * certificate is the headset's own, made on first start and kept, so that a browser told once
++ * to go on anyway keeps going on.
++ */
++public final class TlsProxy {
++    public interface Log {
++        void info(String text);
++    }
++
++    private final int port;
++    private final int target;
++    private final File folder;
++    private final Log log;
++    private volatile ServerSocket server;
++
++    public TlsProxy(int port, int target, File folder, Log log) {
++        this.port = port;
++        this.target = target;
++        this.folder = folder;
++        this.log = log;
++    }
++
++    public void start() {
++        Thread thread = new Thread(this::run, "tv-https");
++        thread.setDaemon(true);
++        thread.start();
++    }
++
++    public void stop() {
++        ServerSocket current = server;
++        server = null;
++        if (current != null) {
++            try {
++                current.close();
++            } catch (IOException ignored) {
++            }
++        }
++    }
++
++    private void run() {
++        try {
++            SSLContext context = context();
++            SSLServerSocket socket =
++                    (SSLServerSocket) context.getServerSocketFactory().createServerSocket();
++            socket.setReuseAddress(true);
++            socket.bind(new InetSocketAddress(port));
++            server = socket;
++            log.info("TV mode over HTTPS on port " + port);
++            while (server != null) {
++                Socket client = socket.accept();
++                Thread connection = new Thread(() -> serve((SSLSocket) client), "tv-https-conn");
++                connection.setDaemon(true);
++                connection.start();
++            }
++        } catch (Exception e) {
++            if (server != null) {
++                log.info("TV mode over HTTPS stopped: " + e);
++            }
++        }
++    }
++
++    private void serve(SSLSocket client) {
++        try (SSLSocket tls = client; Socket plain = new Socket()) {
++            tls.setTcpNoDelay(true);
++            tls.setSoTimeout(0);
++            tls.startHandshake();
++            plain.setTcpNoDelay(true);
++            plain.connect(new InetSocketAddress("127.0.0.1", target), 3000);
++            Thread up = new Thread(() -> pump(tls, plain), "tv-https-up");
++            up.setDaemon(true);
++            up.start();
++            pump(plain, tls);
++            up.join(2000);
++        } catch (Exception e) {
++            // A browser that turned the certificate down, or went away.
++        }
++    }
++
++    private static void pump(Socket from, Socket to) {
++        byte[] buffer = new byte[64 * 1024];
++        try {
++            InputStream in = from.getInputStream();
++            OutputStream out = to.getOutputStream();
++            for (int count; (count = in.read(buffer)) > 0; ) {
++                out.write(buffer, 0, count);
++                out.flush();
++            }
++        } catch (IOException ignored) {
++        }
++        try {
++            from.close();
++        } catch (IOException ignored) {
++        }
++        try {
++            to.close();
++        } catch (IOException ignored) {
++        }
++    }
++
++    // --- the certificate --------------------------------------------------------------------
++
++    private SSLContext context() throws Exception {
++        File keyFile = new File(folder, "tv-tls.key");
++        File certFile = new File(folder, "tv-tls.crt");
++        PrivateKey key = null;
++        X509Certificate cert = null;
++        if (keyFile.isFile() && certFile.isFile()) {
++            try {
++                key = KeyFactory.getInstance("RSA").generatePrivate(
++                        new PKCS8EncodedKeySpec(Files.readAllBytes(keyFile.toPath())));
++                cert = (X509Certificate) CertificateFactory.getInstance("X.509")
++                        .generateCertificate(new ByteArrayInputStream(
++                                Files.readAllBytes(certFile.toPath())));
++            } catch (Exception e) {
++                key = null;
++                cert = null;
++            }
++        }
++        if (key == null || cert == null) {
++            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
++            generator.initialize(2048, new SecureRandom());
++            KeyPair pair = generator.generateKeyPair();
++            byte[] der = selfSigned(pair, "PlayRoom VR TV");
++            key = pair.getPrivate();
++            cert = (X509Certificate) CertificateFactory.getInstance("X.509")
++                    .generateCertificate(new ByteArrayInputStream(der));
++            folder.mkdirs();
++            Files.write(keyFile.toPath(), key.getEncoded());
++            Files.write(certFile.toPath(), der);
++            log.info("TV mode: made the headset's HTTPS certificate");
++        }
++        KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
++        store.load(null, null);
++        char[] password = "playroom".toCharArray();
++        store.setKeyEntry("tv", key, password, new Certificate[] {cert});
++        KeyManagerFactory managers =
++                KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
++        managers.init(store, password);
++        SSLContext context = SSLContext.getInstance("TLS");
++        context.init(managers.getKeyManagers(), null, null);
++        return context;
++    }
++
++    /** A self-signed X.509 v3 certificate (SHA256withRSA) for the key pair, valid 2025-2045. */
++    static byte[] selfSigned(KeyPair pair, String commonName) throws Exception {
++        byte[] sha256WithRsa = oid(1, 2, 840, 113549, 1, 1, 11);
++        byte[] algorithm = seq(sha256WithRsa, tlv(0x05, new byte[0]));
++        byte[] name = seq(set(seq(oid(2, 5, 4, 3), tlv(0x0c, commonName.getBytes("UTF-8")))));
++        byte[] validity = seq(tlv(0x17, "250101000000Z".getBytes("US-ASCII")),
++                tlv(0x18, "20450101000000Z".getBytes("US-ASCII")));
++        PublicKey publicKey = pair.getPublic();
++        byte[] serial = new BigInteger(63, new SecureRandom()).add(BigInteger.ONE).toByteArray();
++        // Extensions: basic constraints (not a CA) and key usage (digital signature, key
++        // encipherment), and server authentication.
++        byte[] basic = seq(oid(2, 5, 29, 19), tlv(0x04, seq()));
++        byte[] usage = seq(oid(2, 5, 29, 15), tlv(0x01, new byte[] {(byte) 0xff}),
++                tlv(0x04, tlv(0x03, new byte[] {5, (byte) 0xa0})));
++        byte[] extended = seq(oid(2, 5, 29, 37), tlv(0x04, seq(oid(1, 3, 6, 1, 5, 5, 7, 3, 1))));
++        byte[] extensions = tlv(0xa3, seq(basic, usage, extended));
++        byte[] tbs = seq(tlv(0xa0, tlv(0x02, new byte[] {2})), tlv(0x02, serial), algorithm, name,
++                validity, name, publicKey.getEncoded(), extensions);
++        Signature signature = Signature.getInstance("SHA256withRSA");
++        signature.initSign(pair.getPrivate());
++        signature.update(tbs);
++        byte[] signed = signature.sign();
++        byte[] bits = new byte[signed.length + 1];
++        System.arraycopy(signed, 0, bits, 1, signed.length);
++        return seq(tbs, algorithm, tlv(0x03, bits));
++    }
++
++    private static byte[] tlv(int tag, byte[] value) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write(tag);
++        int length = value.length;
++        if (length < 0x80) {
++            out.write(length);
++        } else if (length < 0x100) {
++            out.write(0x81);
++            out.write(length);
++        } else if (length < 0x10000) {
++            out.write(0x82);
++            out.write(length >> 8);
++            out.write(length);
++        } else {
++            out.write(0x83);
++            out.write(length >> 16);
++            out.write(length >> 8);
++            out.write(length);
++        }
++        out.write(value, 0, value.length);
++        return out.toByteArray();
++    }
++
++    private static byte[] seq(byte[]... parts) {
++        return tlv(0x30, concat(parts));
++    }
++
++    private static byte[] set(byte[]... parts) {
++        return tlv(0x31, concat(parts));
++    }
++
++    private static byte[] concat(byte[]... parts) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        for (byte[] part : parts) {
++            out.write(part, 0, part.length);
++        }
++        return out.toByteArray();
++    }
++
++    private static byte[] oid(long... arcs) {
++        ByteArrayOutputStream out = new ByteArrayOutputStream();
++        out.write((int) (arcs[0] * 40 + arcs[1]));
++        for (int i = 2; i < arcs.length; i++) {
++            long arc = arcs[i];
++            int groups = 1;
++            for (long rest = arc >> 7; rest > 0; rest >>= 7) {
++                groups++;
++            }
++            for (int g = groups - 1; g >= 0; g--) {
++                int bits = (int) ((arc >> (7 * g)) & 0x7f);
++                out.write(g > 0 ? bits | 0x80 : bits);
++            }
++        }
++        return tlv(0x06, out.toByteArray());
++    }
++}
+diff --git a/quest-host/tv/index.html b/quest-host/tv/index.html
+new file mode 100644
+index 0000000..b47495b
+--- /dev/null
++++ b/quest-host/tv/index.html
+@@ -0,0 +1,545 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
++<title>PlayRoom VR TV</title>
++<link rel="icon" href="data:,">
++<style>
++  :root { color-scheme: dark; --p1: #3b82f6; --p2: #ef4444; --p3: #22c55e; --p4: #ec4899; }
++  * { box-sizing: border-box; }
++  html, body { margin: 0; height: 100%; background: #000; color: #eee;
++    font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
++  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
++  #screen, #video { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; }
++  #bar { position: fixed; left: 0; right: 0; top: 0; display: flex; gap: 8px; align-items: center;
++    padding: 10px 14px; background: linear-gradient(#000c, #0000); transition: opacity .4s; z-index: 2; }
++  #bar.hidden { opacity: 0; pointer-events: none; }
++  #title { font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
++  #status { color: #aaa; font-size: 14px; }
++  button { font: inherit; color: #fff; background: #ffffff1f; border: 1px solid #ffffff33;
++    border-radius: 8px; padding: 6px 12px; cursor: pointer; }
++  button:hover { background: #ffffff33; }
++  button:focus-visible { outline: 2px solid #fff; }
++  #message { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
++    justify-content: center; gap: 10px; text-align: center; padding: 24px; color: #bbb; z-index: 1; }
++  #message h1 { font-size: 24px; color: #fff; margin: 0; }
++  #message p { margin: 0; max-width: 34em; }
++  #players { position: fixed; right: 14px; top: 56px; width: min(560px, calc(100% - 28px));
++    background: #111e; border: 1px solid #333; border-radius: 12px; padding: 14px; z-index: 3;
++    display: none; max-height: calc(100% - 70px); overflow: auto; backdrop-filter: blur(8px); }
++  #players.open { display: block; }
++  #players h2 { margin: 0 0 4px; font-size: 18px; }
++  #players .hint { color: #999; font-size: 13px; margin: 0 0 12px; }
++  .pad { padding: 10px 0; border-top: 1px solid #2a2a2a; }
++  .pad { display: flex; align-items: center; gap: 10px; }
++  .pad .who { width: 96px; flex: none; }
++  .pad button { font: inherit; font-size: 13px; color: #fff; background: #2c3e66; border: 1px solid #557; border-radius: 8px; padding: 6px 10px; }
++  .pad .taken { flex: 1; color: #ccc; padding: 6px 8px; border: 1px dashed #444; border-radius: 8px; }
++  .pad.yours { background: #ffffff10; border-radius: 10px; padding-left: 8px; padding-right: 8px; }
++  .you { font-size: 20px; font-weight: 700; padding: 10px 12px; border-radius: 10px; background: #333; margin-bottom: 10px; }
++  .you.p0 { background: var(--p1); } .you.p1 { background: var(--p2); }
++  .you.p2 { background: var(--p3); } .you.p3 { background: var(--p4); }
++  .you-chip { font-weight: 700; outline: 2px solid #fff; }
++  .pad select { flex: 1; min-width: 0; }
++  .pad .device { font-weight: 600; }
++  .pad .name { color: #aaa; font-size: 13px; }
++  .pad .mine { color: #8ab4ff; font-size: 12px; margin-left: 6px; }
++  select { font: inherit; color: #fff; background: #222; border: 1px solid #555; border-radius: 8px;
++    padding: 6px 8px; }
++  select.p0 { background: var(--p1); } select.p1 { background: var(--p2); }
++  select.p2 { background: var(--p3); } select.p3 { background: var(--p4); }
++  .controls { width: 100%; display: flex; align-items: center; gap: 8px; color: #aaa; font-size: 13px; }
++  #pads { display: flex; gap: 6px; }
++  .chip { font-size: 12px; padding: 3px 8px; border-radius: 99px; background: #333; }
++  .chip.p0 { background: var(--p1); } .chip.p1 { background: var(--p2); }
++  .chip.p2 { background: var(--p3); } .chip.p3 { background: var(--p4); }
++  #badge { position: fixed; left: 12px; bottom: 12px; z-index: 2; font-weight: 700; font-size: 15px;
++    padding: 5px 12px; border-radius: 99px; background: #000a; border: 2px solid #fff8; display: none; }
++  #badge.p0 { background: var(--p1); } #badge.p1 { background: var(--p2); }
++  #badge.p2 { background: var(--p3); } #badge.p3 { background: var(--p4); }
++  #keys { color: #888; font-size: 12px; margin-top: 12px; }
++</style>
++</head>
++<body>
++<div id="stage"><canvas id="screen"></canvas><video id="video" muted playsinline autoplay></video></div>
++<div id="message"><h1>PlayRoom VR TV</h1><p id="message-text">Connecting to the headset…</p></div>
++<div id="badge"></div>
++<div id="bar">
++  <div id="title">PlayRoom VR TV</div>
++  <div id="pads"></div>
++  <div id="status"></div>
++  <button id="players-button" title="Choose who plays as which player">Players</button>
++  <button id="sound-button" title="Sound">🔈 Tap for sound</button>
++  <button id="full-button" title="Full screen">⛶</button>
++</div>
++<div id="players" role="dialog" aria-label="Players">
++  <h2>Players</h2>
++  <div id="you" class="you"></div>
++  <p class="hint">This device is one player. Pick its controller from the free ones: those paired to the
++    Quest (gamepads, and Touch when the VR player uses a gamepad) and those on this device. You change only your own
++    player. The VR player is player 1; their controller is chosen in the headset before the game starts.</p>
++  <div id="player-list"></div>
++  <div id="keys">Keyboard: WASD stick, arrows d-pad, K ✕, L ○, J □, I △, Q L1, E R1, 1 L2, 3 R2,
++    Enter Options, T touchpad.</div>
++</div>
++<script>
++"use strict";
++const $ = (id) => document.getElementById(id);
++const canvas = $("screen"), video = $("video"), ctx = canvas.getContext("2d");
++const PLAYER_NAMES = ["Player 1", "Player 2", "Player 3", "Player 4"];
++let ws = null, prefix = "", seat = -1, roster = null, frames = 0, bytes = 0, lastPicture = 0;
++let decoder = null;            // the active decoder (WebCodecs or MSE)
++let streamSize = null;         // {w, h}
++let wantKey = true;
++
++// ---------------------------------------------------------------- H.264 bits
++function nalUnits(data) {      // Annex B -> [Uint8Array nal]
++  const out = []; let start = -1;
++  for (let i = 0; i + 2 < data.length; i++) {
++    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
++      if (start >= 0) out.push(data.subarray(start, i > 0 && data[i - 1] === 0 ? i - 1 : i));
++      start = i + 3; i += 2;
++    }
++  }
++  if (start >= 0) out.push(data.subarray(start));
++  return out.filter((n) => n.length > 0);
++}
++const hex2 = (b) => b.toString(16).padStart(2, "0");
++
++// ---------------------------------------------------------------- WebCodecs
++class CodecsDecoder {
++  constructor() { this.codec = null; this.dec = null; }
++  feed(key, time, data) {
++    if (key) {
++      const sps = nalUnits(data).find((n) => (n[0] & 31) === 7);
++      if (sps) {
++        const codec = "avc1." + hex2(sps[1]) + hex2(sps[2]) + hex2(sps[3]);
++        if (!this.dec || this.dec.state === "closed" || codec !== this.codec) this.open(codec);
++      }
++    }
++    if (!this.dec || this.dec.state !== "configured") return false;
++    if (this.dec.decodeQueueSize > 4 && !key) return true;   // behind: skip until it catches up
++    this.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: time, data }));
++    return true;
++  }
++  open(codec) {
++    if (this.dec && this.dec.state !== "closed") this.dec.close();
++    this.codec = codec;
++    this.dec = new VideoDecoder({
++      output: (frame) => {
++        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
++          canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
++        }
++        ctx.drawImage(frame, 0, 0); frame.close(); shown();
++      },
++      error: (e) => { console.warn("decoder", e); requestKey(); },
++    });
++    this.dec.configure({ codec, optimizeForLatency: true});
++    canvas.style.display = "block"; video.style.display = "none";
++  }
++  close() { if (this.dec && this.dec.state !== "closed") this.dec.close(); }
++}
++
++// ---------------------------------------------------------------- MSE (fragmented MP4)
++function box(type, ...parts) {
++  let size = 8; for (const p of parts) size += p.length;
++  const out = new Uint8Array(size), v = new DataView(out.buffer);
++  v.setUint32(0, size); for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
++  let o = 8; for (const p of parts) { out.set(p, o); o += p.length; }
++  return out;
++}
++function bytesOf(...vals) {    // [size, value] pairs, big endian
++  let n = 0; for (const [s] of vals) n += s;
++  const out = new Uint8Array(n), v = new DataView(out.buffer); let o = 0;
++  for (const [s, x] of vals) {
++    if (s === 1) v.setUint8(o, x); else if (s === 2) v.setUint16(o, x);
++    else if (s === 4) v.setUint32(o, x >>> 0);
++    else if (s === 8) { v.setUint32(o, Math.floor(x / 4294967296)); v.setUint32(o + 4, x >>> 0); }
++    o += s;
++  }
++  return out;
++}
++const full = (type, version, flags, ...parts) => box(type, bytesOf([1, version], [1, flags >> 16], [2, flags & 0xffff]), ...parts);
++const zeros = (n) => new Uint8Array(n);
++const MATRIX = bytesOf([4, 0x10000], [4, 0], [4, 0], [4, 0], [4, 0x10000], [4, 0], [4, 0], [4, 0], [4, 0x40000000]);
++function initSegment(w, h, sps, pps) {
++  const avcC = box("avcC", bytesOf([1, 1], [1, sps[1]], [1, sps[2]], [1, sps[3]], [1, 0xff], [1, 0xe1], [2, sps.length]),
++    sps, bytesOf([1, 1], [2, pps.length]), pps);
++  const avc1 = box("avc1", zeros(6), bytesOf([2, 1], [2, 0], [2, 0], [4, 0], [4, 0], [4, 0], [2, w], [2, h],
++    [4, 0x480000], [4, 0x480000], [4, 0], [2, 1]), zeros(32), bytesOf([2, 0x18], [2, 0xffff]), avcC);
++  const stbl = box("stbl", full("stsd", 0, 0, bytesOf([4, 1]), avc1), full("stts", 0, 0, bytesOf([4, 0])),
++    full("stsc", 0, 0, bytesOf([4, 0])), full("stsz", 0, 0, bytesOf([4, 0], [4, 0])), full("stco", 0, 0, bytesOf([4, 0])));
++  const minf = box("minf", full("vmhd", 0, 1, zeros(8)), box("dinf", full("dref", 0, 0, bytesOf([4, 1]), full("url ", 0, 1))), stbl);
++  const mdia = box("mdia", full("mdhd", 0, 0, bytesOf([4, 0], [4, 0], [4, 90000], [4, 0], [2, 0x55c4], [2, 0])),
++    full("hdlr", 0, 0, bytesOf([4, 0]), new TextEncoder().encode("vide"), zeros(12), new TextEncoder().encode("TV\0")), minf);
++  const tkhd = full("tkhd", 0, 3, bytesOf([4, 0], [4, 0], [4, 1], [4, 0], [4, 0], [4, 0], [4, 0], [2, 0], [2, 0], [2, 0], [2, 0]),
++    MATRIX, bytesOf([4, w * 65536], [4, h * 65536]));
++  const mvhd = full("mvhd", 0, 0, bytesOf([4, 0], [4, 0], [4, 1000], [4, 0], [4, 0x10000], [2, 0x100], [2, 0], [4, 0], [4, 0]),
++    MATRIX, zeros(24), bytesOf([4, 2]));
++  const mvex = box("mvex", full("trex", 0, 0, bytesOf([4, 1], [4, 1], [4, 0], [4, 0], [4, 0])));
++  const ftyp = box("ftyp", new TextEncoder().encode("isom"), bytesOf([4, 0x200]), new TextEncoder().encode("isomiso6avc1mp41"));
++  const moov = box("moov", mvhd, box("trak", tkhd, mdia), mvex);
++  const out = new Uint8Array(ftyp.length + moov.length); out.set(ftyp); out.set(moov, ftyp.length); return out;
++}
++function mediaSegment(seq, time, duration, key, sample) {
++  const trunFor = (offset) => full("trun", 0, 0x000701, bytesOf([4, 1], [4, offset], [4, duration], [4, sample.length],
++    [4, key ? 0x02000000 : 0x01010000]));
++  const make = (offset) => box("moof", full("mfhd", 0, 0, bytesOf([4, seq])),
++    box("traf", full("tfhd", 0, 0x020000, bytesOf([4, 1])), full("tfdt", 1, 0, bytesOf([8, time])), trunFor(offset)));
++  const moofSize = make(0).length;
++  const moof = make(moofSize + 8), mdat = box("mdat", sample);
++  const out = new Uint8Array(moof.length + mdat.length); out.set(moof); out.set(mdat, moof.length); return out;
++}
++class MseDecoder {
++  constructor() {
++    this.MS = window.ManagedMediaSource || window.MediaSource;
++    this.ms = null; this.sb = null; this.queue = []; this.seq = 1; this.first = null; this.lastTime = 0;
++    this.sps = null; this.pps = null; this.codec = null;
++  }
++  feed(key, time, data) {
++    const nals = nalUnits(data);
++    const samples = [];
++    for (const n of nals) {
++      const t = n[0] & 31;
++      if (t === 7) this.sps = n; else if (t === 8) this.pps = n; else if (t !== 9) samples.push(n);
++    }
++    if (key && this.sps && this.pps) {
++      const codec = "avc1." + hex2(this.sps[1]) + hex2(this.sps[2]) + hex2(this.sps[3]);
++      if (!this.ms || codec !== this.codec || this.size !== streamSize) this.open(codec);
++    }
++    if (!this.ms || this.first === null && !key) return !!this.ms;
++    let length = 0; for (const n of samples) length += 4 + n.length;
++    const sample = new Uint8Array(length), v = new DataView(sample.buffer); let o = 0;
++    for (const n of samples) { v.setUint32(o, n.length); sample.set(n, o + 4); o += 4 + n.length; }
++    if (this.first === null) this.first = time;
++    let t = Math.round((time - this.first) * 0.09);
++    if (t <= this.lastTime && this.seq > 1) t = this.lastTime + 1;
++    this.lastTime = t;
++    this.append(mediaSegment(this.seq++, t, 3000, key, sample));
++    return true;
++  }
++  open(codec) {
++    this.close();
++    this.codec = codec; this.size = streamSize; this.seq = 1; this.first = null; this.lastTime = 0; this.queue = [];
++    const init = initSegment(streamSize.w, streamSize.h, this.sps, this.pps);
++    this.ms = new this.MS();
++    video.disableRemotePlayback = true;
++    video.src = URL.createObjectURL(this.ms);
++    this.queue.push(init);
++    this.ms.addEventListener("sourceopen", () => {
++      try {
++        this.sb = this.ms.addSourceBuffer('video/mp4; codecs="' + codec + '"');
++        this.sb.mode = "segments";
++        this.sb.addEventListener("updateend", () => this.pump());
++        this.pump();
++      } catch (e) { fail("This browser cannot play the stream (" + e.message + ")."); }
++    });
++    video.style.display = "block"; canvas.style.display = "none";
++    video.play().catch(() => {});
++  }
++  append(segment) { this.queue.push(segment); if (this.queue.length > 90) this.queue.splice(1, 30); this.pump(); }
++  pump() {
++    if (!this.sb || this.sb.updating || !this.queue.length) return;
++    try { this.sb.appendBuffer(this.queue.shift()); } catch (e) { console.warn(e); requestKey(); }
++  }
++  tick() {          // stay at the live edge
++    if (!this.sb || !video.buffered.length) return;
++    const end = video.buffered.end(video.buffered.length - 1);
++    const behind = end - video.currentTime;
++    if (behind > 0.3 || video.currentTime < video.buffered.start(0)) video.currentTime = Math.max(0, end - 0.03);
++    else video.playbackRate = behind > 0.12 ? 1.25 : behind > 0.07 ? 1.08 : 1.0;
++    if (video.paused) video.play().catch(() => {});
++    if (!this.sb.updating && video.currentTime > 20 && video.buffered.start(0) < video.currentTime - 15) {
++      try { this.sb.remove(0, video.currentTime - 10); } catch (e) {}
++    }
++  }
++  close() {
++    if (this.ms && this.ms.readyState === "open") { try { this.ms.endOfStream(); } catch (e) {} }
++    this.ms = null; this.sb = null;
++  }
++}
++if (video.requestVideoFrameCallback) {
++  const onFrame = () => { shown(); video.requestVideoFrameCallback(onFrame); };
++  video.requestVideoFrameCallback(onFrame);
++} else video.addEventListener("timeupdate", () => shown());
++
++// ---------------------------------------------------------------- connection
++function makeDecoder() {
++  if (window.VideoDecoder && window.isSecureContext) return new CodecsDecoder();
++  if (window.ManagedMediaSource || window.MediaSource) return new MseDecoder();
++  return null;
++}
++function requestKey() { wantKey = true; if (ws && ws.readyState === 1) ws.send(new Uint8Array([0x13])); }
++function setMessage(text) { $("message").style.display = text ? "flex" : "none"; if (text) $("message-text").textContent = text; }
++function fail(text) { setMessage(text); }
++function shown() { if (!lastPicture) setMessage(""); lastPicture = performance.now(); frames++; }
++
++function connect() {
++  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
++  ws.binaryType = "arraybuffer";
++  ws.onopen = () => { sayWho(); setMessage(lastPicture ? "" : "Waiting for the TV picture… Start The PlayRoom VR in the headset."); sentNames.clear(); requestKey(); };
++  ws.onclose = () => {
++    setMessage("The headset is not reachable. Trying again…"); lastPicture = 0;
++    if (decoder) decoder.close(); decoder = null;
++    setTimeout(connect, 1500);
++  };
++  ws.onmessage = (event) => {
++    if (typeof event.data === "string") { onText(JSON.parse(event.data)); return; }
++    const data = new Uint8Array(event.data);
++    if (data[0] === 0x01) {
++      streamSize = { w: data[1] << 8 | data[2], h: data[3] << 8 | data[4] };
++      if (decoder) decoder.close();
++      decoder = makeDecoder();
++      if (!decoder) fail("This browser cannot show video. Try Chrome, Edge or Firefox.");
++      wantKey = true;
++    } else if (data[0] === 0x02 && decoder) {
++      const key = (data[1] & 1) !== 0;
++      const view = new DataView(data.buffer, data.byteOffset);
++      const time = view.getUint32(2) * 4294967296 + view.getUint32(6);
++      bytes += data.length;
++      if (wantKey && !key) return;
++      wantKey = false;
++      try { if (!decoder.feed(key, time, data.subarray(10))) requestKey(); }
++      catch (e) { console.warn(e); requestKey(); }
++    } else if (data[0] === 0x03) {
++      bytes += data.length;
++      playSound(data.subarray(9));
++    }
++  };
++}
++// ---------------------------------------------------------------- sound
++// 20 ms chunks of 24 kHz stereo, played back to back a little ahead of now. Browsers only
++// start sound after a click, tap or key press on the page.
++let audioCtx = null, audioAt = 0, sounds = 0;
++let soundOn = localStorage.getItem("playroom-tv-sound") !== "off";
++function unlockSound() {
++  try {
++    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
++    if (audioCtx.state === "suspended") audioCtx.resume();
++  } catch (e) { console.warn(e); }
++  drawSound();
++}
++function drawSound() {
++  const b = $("sound-button");
++  const running = audioCtx && audioCtx.state === "running";
++  b.textContent = !soundOn ? "🔇" : running ? "🔊" : "🔈 Tap for sound";
++  b.title = !soundOn ? "Sound off: turn on" : running ? "Sound on: turn off" : "Press to hear the game";
++}
++function playSound(pcm) {
++  if (!soundOn || !audioCtx || audioCtx.state !== "running" || pcm.length < 4) return;
++  const frames = pcm.length >> 2;
++  const buffer = audioCtx.createBuffer(2, frames, 24000);
++  const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
++  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
++  for (let i = 0; i < frames; i++) { left[i] = view.getInt16(i * 4, true) / 32768; right[i] = view.getInt16(i * 4 + 2, true) / 32768; }
++  const source = audioCtx.createBufferSource();
++  source.buffer = buffer; source.connect(audioCtx.destination);
++  const now = audioCtx.currentTime;
++  // Too close (a gap) or too far behind (a delay that grew): start again 60 ms ahead.
++  if (audioAt < now + 0.01 || audioAt > now + 0.25) audioAt = now + 0.06;
++  source.start(audioAt); audioAt += buffer.duration; sounds++;
++}
++for (const type of ["click", "keydown", "touchend"]) addEventListener(type, unlockSound, { capture: true });
++
++// Who this browser is for good: its gamepads keep the player places they were put in.
++function sayWho() {
++  let id = localStorage.getItem("playroom-tv-id");
++  if (!id) {
++    id = Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
++    localStorage.setItem("playroom-tv-id", id);
++  }
++  const ua = navigator.userAgent;
++  const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iPhone/iPad" : /Windows/.test(ua) ? "Windows"
++    : /Mac OS/.test(ua) ? "Mac" : /CrOS/.test(ua) ? "Chromebook" : /Linux/.test(ua) ? "Linux" : "";
++  const device = localStorage.getItem("playroom-tv-name") || ("Browser" + (os ? " on " + os : ""));
++  const e = new TextEncoder(), i = e.encode(id), n = e.encode(device.slice(0, 60));
++  const msg = new Uint8Array(3 + i.length + n.length);
++  msg[0] = 0x14; msg[1] = i.length; msg.set(i, 2); msg[2 + i.length] = n.length; msg.set(n, 3 + i.length);
++  ws.send(msg);
++}
++function onText(msg) {
++  if (msg.type === "you") { prefix = msg.prefix; seat = msg.seat; drawPlayers(); }
++  if (msg.type === "players") { roster = msg; drawPlayers(); }
++}
++
++// ---------------------------------------------------------------- players screen
++// Every browser, phone and TV is one player (its "place"): it picks the controller that player plays
++// with, out of the free ones paired to the headset and the ones on this device. Nobody else's.
++function deviceLabel(c) {
++  return c.name + (c.local ? " · on the Quest" : mine(c) ? " · this device" : c.device ? " · " + c.device : "");
++}
++function mine(c) { return !!prefix && c.key.startsWith(prefix); }
++function drawPlayers() {
++  if (!roster) return;
++  $("title").textContent = roster.name ? "PlayRoom VR TV · " + roster.name : "PlayRoom VR TV";
++  const list = $("player-list"); list.textContent = "";
++  const chips = $("pads"); chips.textContent = "";
++  const controllers = roster.controllers || [];
++  const seats = roster.seats || [];
++  const held = seat >= 0 ? controllers.find((c) => c.player === seat) : null;
++  // Which player this device is: shown big, here and in the corner.
++  const you = $("you");
++  you.className = seat >= 0 ? "you p" + seat : "you";
++  you.textContent = seat >= 0 ? "You are " + PLAYER_NAMES[seat] + (held ? " · " + held.name : " · pick your controller below")
++    : "You are watching: every player place is taken";
++  const badge = $("badge");
++  badge.style.display = "block";
++  badge.className = seat >= 0 ? "p" + seat : "";
++  badge.textContent = seat >= 0 ? "You: " + PLAYER_NAMES[seat] : "You: watching";
++  const youChip = document.createElement("span");
++  youChip.className = "chip you-chip" + (seat >= 0 ? " p" + seat : "");
++  youChip.textContent = seat >= 0 ? "You: P" + (seat + 1) : "You: watching";
++  chips.append(youChip);
++  // What this device may pick: free controllers on the Quest and its own.
++  const free = controllers.filter((c) => c.player < 0 && c.key !== "headset" && (c.local || mine(c)));
++  for (let p = 0; p < 4; p++) {
++    const holder = controllers.find((c) => c.player === p);
++    const row = document.createElement("div"); row.className = "pad" + (p === seat ? " yours" : "");
++    const label = document.createElement("div"); label.className = "who";
++    const title = document.createElement("div"); title.className = "device"; title.textContent = PLAYER_NAMES[p];
++    title.style.color = getComputedStyle(document.documentElement).getPropertyValue("--p" + (p + 1));
++    const owner = document.createElement("div"); owner.className = "name";
++    owner.textContent = p === seat ? "you" : p === 0 ? "VR player" : seats[p] || "free";
++    label.append(title, owner);
++    row.append(label);
++    if (p === seat) {
++      const select = document.createElement("select");
++      select.title = "Your controller as " + PLAYER_NAMES[p];
++      const none = document.createElement("option"); none.value = ""; none.textContent = "No controller"; select.append(none);
++      for (const c of (holder ? [holder] : []).concat(free)) {
++        const option = document.createElement("option");
++        option.value = c.key;
++        option.textContent = deviceLabel(c);
++        select.append(option);
++      }
++      select.value = holder ? holder.key : "";
++      select.className = "p" + p;
++      select.onchange = () => {
++        if (select.value) assign(select.value, p);
++        else if (holder) assign(holder.key, -1);
++      };
++      row.append(select);
++      const tag = document.createElement("span"); tag.className = "chip p" + p; tag.textContent = "You";
++      row.append(tag);
++    } else {
++      // Somebody else's place (or the VR player's): only they change it.
++      const taken = document.createElement("div"); taken.className = "taken";
++      taken.textContent = holder ? holder.name : p === 0 || seats[p] ? "no controller" : "nobody";
++      row.append(taken);
++      if (p >= 1 && !seats[p]) {
++        const move = document.createElement("button"); move.textContent = "Play as P" + (p + 1);
++        move.title = "Be " + PLAYER_NAMES[p] + " instead";
++        move.onclick = () => { if (ws && ws.readyState === 1) ws.send(new Uint8Array([0x16, p])); };
++        row.append(move);
++      }
++    }
++    list.append(row);
++    if (holder) {
++      const chip = document.createElement("span"); chip.className = "chip p" + p;
++      chip.textContent = "P" + (p + 1) + " " + holder.name;
++      chips.append(chip);
++    }
++  }
++  const note = document.createElement("div"); note.className = "name";
++  note.textContent = free.length ? "Free controllers you can pick: " + free.map(deviceLabel).join(", ")
++    : "No free controllers: pair a gamepad to this device or to the Quest.";
++  list.append(note);
++}
++function assign(key, player) {
++  const k = new TextEncoder().encode(key);
++  const msg = new Uint8Array(3 + k.length); msg[0] = 0x11; msg[1] = k.length; msg.set(k, 2);
++  msg[2 + k.length] = player & 0xff;
++  if (ws && ws.readyState === 1) ws.send(msg);
++}
++$("sound-button").onclick = () => {
++  if (audioCtx && audioCtx.state === "running") { soundOn = !soundOn; localStorage.setItem("playroom-tv-sound", soundOn ? "on" : "off"); }
++  else soundOn = true;
++  unlockSound();
++};
++$("players-button").onclick = () => $("players").classList.toggle("open");
++$("full-button").onclick = () => {
++  if (document.fullscreenElement) document.exitFullscreen();
++  else document.documentElement.requestFullscreen().catch(() => {});
++};
++
++// ---------------------------------------------------------------- gamepads
++const B = { L3: 0x2, R3: 0x4, Options: 0x8, Up: 0x10, Right: 0x20, Down: 0x40, Left: 0x80, L2: 0x100, R2: 0x200,
++  L1: 0x400, R1: 0x800, Triangle: 0x1000, Circle: 0x2000, Cross: 0x4000, Square: 0x8000, TouchPad: 0x100000 };
++const STANDARD = [B.Cross, B.Circle, B.Square, B.Triangle, B.L1, B.R1, B.L2, B.R2, B.TouchPad, B.Options,
++  B.L3, B.R3, B.Up, B.Down, B.Left, B.Right, 0, B.TouchPad];
++const KEYS = { KeyK: B.Cross, KeyL: B.Circle, KeyJ: B.Square, KeyI: B.Triangle, KeyQ: B.L1, KeyE: B.R1,
++  Digit1: B.L2, Digit3: B.R2, Enter: B.Options, KeyT: B.TouchPad, ArrowUp: B.Up, ArrowDown: B.Down,
++  ArrowLeft: B.Left, ArrowRight: B.Right };
++const KEYBOARD_ID = 9;
++const held = new Set(); let keyboardUsed = false;
++addEventListener("keydown", (e) => {
++  if (KEYS[e.code] !== undefined || /^Key[WASD]$/.test(e.code)) { held.add(e.code); keyboardUsed = true; e.preventDefault(); }
++});
++addEventListener("keyup", (e) => held.delete(e.code));
++addEventListener("blur", () => held.clear());
++const axis = (v) => Math.max(0, Math.min(255, Math.round((v + 1) * 127.5)));
++const sentNames = new Map();
++function readPads() {
++  const pads = [];
++  for (const gp of navigator.getGamepads ? navigator.getGamepads() : []) {
++    if (!gp || !gp.connected) continue;
++    let buttons = 0;
++    gp.buttons.forEach((b, i) => { if ((b.pressed || b.value > 0.5) && STANDARD[i]) buttons |= STANDARD[i]; });
++    const a = gp.axes;
++    const trigger = (i) => gp.buttons[i] ? Math.round(gp.buttons[i].value * 255) : 0;
++    pads.push({ id: gp.index & 7, name: gp.id.replace(/\s*\(.*$/, "") || "Gamepad", buttons,
++      lx: axis(a[0] || 0), ly: axis(a[1] || 0), rx: axis(a[2] || 0), ry: axis(a[3] || 0), l2: trigger(6), r2: trigger(7) });
++  }
++  if (keyboardUsed) {
++    let buttons = 0; for (const k of held) buttons |= KEYS[k] || 0;
++    const x = (held.has("KeyD") ? 1 : 0) - (held.has("KeyA") ? 1 : 0);
++    const y = (held.has("KeyS") ? 1 : 0) - (held.has("KeyW") ? 1 : 0);
++    pads.push({ id: KEYBOARD_ID, name: "Keyboard", buttons, lx: axis(x), ly: axis(y), rx: 128, ry: 128,
++      l2: held.has("Digit1") ? 255 : 0, r2: held.has("Digit3") ? 255 : 0 });
++  }
++  return pads;
++}
++function sendPads() {
++  if (!ws || ws.readyState !== 1) return;
++  const pads = readPads();
++  if (!pads.length) return;
++  for (const p of pads) {
++    if (sentNames.get(p.id) !== p.name) {
++      const n = new TextEncoder().encode(p.name.slice(0, 60));
++      const m = new Uint8Array(3 + n.length); m[0] = 0x12; m[1] = p.id; m[2] = n.length; m.set(n, 3);
++      ws.send(m); sentNames.set(p.id, p.name);
++    }
++  }
++  const msg = new Uint8Array(2 + pads.length * 11), v = new DataView(msg.buffer);
++  msg[0] = 0x10; msg[1] = pads.length;
++  pads.forEach((p, i) => {
++    const o = 2 + i * 11;
++    msg[o] = p.id; v.setUint32(o + 1, p.buttons, true);
++    msg.set([p.lx, p.ly, p.rx, p.ry, p.l2, p.r2], o + 5);
++  });
++  ws.send(msg);
++}
++setInterval(sendPads, 1000 / 60);
++
++// ---------------------------------------------------------------- status, bar
++let barTimer = 0;
++function showBar() { $("bar").classList.remove("hidden"); clearTimeout(barTimer); barTimer = setTimeout(() => { if (!$("players").classList.contains("open") && lastPicture) $("bar").classList.add("hidden"); }, 3000); }
++addEventListener("mousemove", showBar); addEventListener("touchstart", showBar); showBar();
++setInterval(() => {
++  if (decoder && decoder.tick) decoder.tick();
++}, 100);
++let lastFrames = 0, lastBytes = 0;
++setInterval(() => {
++  drawSound();
++  const fps = frames - lastFrames, kbps = Math.round((bytes - lastBytes) * 8 / 1000);
++  lastFrames = frames; lastBytes = bytes;
++  $("status").textContent = lastPicture ? fps + " fps · " + kbps + " kbit/s" : "";
++  if (lastPicture && performance.now() - lastPicture > 3000 && ws && ws.readyState === 1) {
++    setMessage("The game shows nothing on the TV right now."); lastPicture = 0;
++  }
++}, 1000);
++connect();
++</script>
++</body>
++</html>
+diff --git a/tools/tests/pad_router_test.cpp b/tools/tests/pad_router_test.cpp
+index 1cf7bc2..3859e6d 100644
+--- a/tools/tests/pad_router_test.cpp
++++ b/tools/tests/pad_router_test.cpp
+@@ -28,7 +28,9 @@ struct Bench {
+     std::vector<std::string> notices;
+     double time{};
+ 
+-    Bench() {
++    /// `controls`: see PadRouter::SetControls. Most checks are of "whichever was used last".
++    explicit Bench(int controls = 2) {
++        router.SetControls(controls, 0.0);
+         router.SetSink([this](const PadRouter::Output& output) {
+             out = output;
+             ++sent;
+@@ -703,6 +705,46 @@ int main() {
+               "and the stick says nothing else meanwhile");
+     }
+ 
++    // --- a controller chosen before the game starts ----------------------------------------
++    {
++        Bench bench(0);
++        bench.router.SetPlaying(true, 0.0);
++        bench.router.SetGamepadConnected(true, true, 0.0);
++        TouchState touch = Held();
++        bench.Pass(0.1, &touch);
++        touch.a = true;
++        bench.Pass(0.1, &touch);
++        touch.a = false;
++        touch.right_x = 1.0f;
++        bench.Pass(0.1, &touch);
++        Check(bench.Source() == Source::Gamepad,
++              "with the gamepad chosen, the headset's controllers never take over from it");
++        bench.router.Use(Source::Touch, bench.time);
++        Check(bench.Source() == Source::Gamepad, "not even from the host's menu");
++        bench.router.SetGamepadConnected(false, false, bench.time);
++        touch.b = true;
++        bench.Pass(0.1, &touch);
++        Check(bench.Source() == Source::None, "nor while the gamepad is away");
++        bench.router.SetGamepadConnected(true, true, bench.time);
++        Check(bench.Source() == Source::Gamepad, "and the gamepad is back as soon as it is");
++    }
++    {
++        Bench bench(1);
++        bench.router.SetPlaying(true, 0.0);
++        bench.router.SetGamepadConnected(true, true, 0.0);
++        Check(bench.Source() == Source::None, "with the headset's controllers chosen, a gamepad alone does not play");
++        TouchState touch = Held();
++        bench.Pass(0.1, &touch);
++        Check(bench.Source() == Source::Touch, "the headset's controllers do once they are there");
++        GamepadState pad;
++        pad.buttons = PadButton::Cross;
++        bench.router.SetGamepad(pad, bench.time);
++        Check(bench.Source() == Source::Touch, "and a gamepad's button does not take over");
++        bench.router.SetGamepadConnected(false, false, bench.time);
++        bench.router.SetGamepadConnected(true, true, bench.time);
++        Check(bench.Source() == Source::Touch, "nor a gamepad that comes back");
++    }
++
+     std::printf("%d failed\n", failures);
+     return failures == 0 ? 0 : 1;
+ }
